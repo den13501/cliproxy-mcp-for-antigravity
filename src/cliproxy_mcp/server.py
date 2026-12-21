@@ -199,6 +199,7 @@ def _format_comparison_markdown(results: list[dict[str, Any]]) -> str:
 
 async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
     prefs = _get_prefs_store().load()
+    jobs = [j.to_summary_dict() for j in _review_jobs.list_jobs()]
     try:
         config = CLIProxyConfig.from_env()
         client = CLIProxyClient(config)
@@ -209,6 +210,7 @@ async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
             "default_model": config.default_model,
             "default_protocol": config.default_protocol,
             "preferences": prefs.to_dict(),
+            "jobs": jobs,
             "prompt": prompt,
             "error": None,
         }
@@ -219,6 +221,7 @@ async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
             "default_model": os.environ.get("CLIPROXY_DEFAULT_MODEL", "").strip(),
             "default_protocol": os.environ.get("CLIPROXY_PROTOCOL", "openai").strip(),
             "preferences": prefs.to_dict(),
+            "jobs": jobs,
             "prompt": prompt,
             "error": str(exc),
         }
@@ -482,21 +485,38 @@ async def review_code(
         git_ref=git_ref,
     )
 
-    client = CLIProxyClient(config)
-    resp = await client.agentic_chat(
-        review_prompt,
-        tools=READONLY_TOOL_SPECS,
-        tool_executor=sandbox.execute_tool,
+    job = _review_jobs.register_sync(
         model=target_model,
-        system_prompt=REVIEW_SYSTEM_PROMPT,
-        max_tokens=resolved_max_tokens,
-        reasoning_effort=resolved_effort,
-        explore_reasoning_effort=resolved_explore,
         protocol=resolved_protocol,
+        workspace_dir=str(sandbox.root),
+        explore_effort=resolved_explore or "off",
+        final_effort=resolved_effort or "off",
         max_steps=max_steps,
-        time_budget_seconds=time_budget_seconds,
+        focus=(focus or "").strip()[:160],
     )
-    return _format_agentic_response(resp, include_reasoning=include_reasoning)
+    client = CLIProxyClient(config)
+    try:
+        resp = await client.agentic_chat(
+            review_prompt,
+            tools=READONLY_TOOL_SPECS,
+            tool_executor=sandbox.execute_tool,
+            model=target_model,
+            system_prompt=REVIEW_SYSTEM_PROMPT,
+            max_tokens=resolved_max_tokens,
+            reasoning_effort=resolved_effort,
+            explore_reasoning_effort=resolved_explore,
+            protocol=resolved_protocol,
+            max_steps=max_steps,
+            time_budget_seconds=time_budget_seconds,
+            on_progress=job.update_progress,
+            on_chunk=job.append_chunk,
+        )
+        formatted = _format_agentic_response(resp, include_reasoning=include_reasoning)
+        job.finish_success(formatted)
+        return formatted
+    except Exception as exc:
+        job.finish_error(str(exc))
+        raise
 
 
 @mcp.tool()
@@ -572,6 +592,7 @@ async def start_review_code(
             max_steps=max_steps,
             time_budget_seconds=time_budget_seconds,
             on_progress=job.update_progress,
+            on_chunk=job.append_chunk,
         )
         return _format_agentic_response(resp, include_reasoning=include_reasoning)
 
@@ -583,6 +604,7 @@ async def start_review_code(
         explore_effort=resolved_explore or "off",
         final_effort=resolved_effort or "off",
         max_steps=max_steps,
+        focus=(focus or "").strip()[:160],
     )
     effort_desc = (
         f"{job.explore_effort} -> {job.final_effort}"
@@ -819,6 +841,27 @@ async def app_run_models(
         "prompt": prompt,
         "results": results,
     }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_list_jobs() -> CallToolResult:
+    """App-only tool: return live and recent code review jobs for the Live Monitor tab."""
+    payload = {"jobs": [j.to_summary_dict() for j in _review_jobs.list_jobs()]}
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_cancel_job(job_id: str) -> CallToolResult:
+    """App-only tool: cancel a running background review job from the Live Monitor UI."""
+    _review_jobs.cancel(job_id)
+    payload = {"jobs": [j.to_summary_dict() for j in _review_jobs.list_jobs()]}
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
         structured_content=payload,

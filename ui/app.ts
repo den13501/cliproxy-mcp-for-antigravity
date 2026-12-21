@@ -42,18 +42,40 @@ interface QueryResultItem {
   error?: string | null;
 }
 
+interface JobSummary {
+  job_id: string;
+  model: string;
+  protocol: string;
+  workspace_dir: string;
+  focus?: string;
+  explore_effort: string;
+  final_effort: string;
+  max_steps: number;
+  is_background: boolean;
+  status: "running" | "completed" | "failed" | "cancelled";
+  phase: string;
+  current_step: number;
+  elapsed_seconds: number;
+  tool_trace: string[];
+  live_reasoning: string;
+  live_content: string;
+  result_text?: string | null;
+  error?: string | null;
+}
+
 interface StructuredPayload {
   mode?: "playground" | "compare";
   models?: Array<ModelInfoItem | string>;
   default_model?: string;
   default_protocol?: string;
   preferences?: PreferencesData;
+  jobs?: JobSummary[];
   prompt?: string;
   results?: QueryResultItem[];
   error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "0.2.0" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "0.3.0" }, {});
 
 let allModels: ModelInfoItem[] = [];
 let modelById = new Map<string, ModelInfoItem>();
@@ -61,6 +83,13 @@ let pinnedModels: string[] = [];
 let modelSettings: Record<string, ModelSetting> = {};
 let selectedModels: string[] = [];
 let defaultProtocol: Protocol = "openai";
+
+let activeTab: "playground" | "monitor" = "playground";
+let isInlineCompareMode = false;
+let currentJobs: JobSummary[] = [];
+let pollTimer: number | null = null;
+let pollInFlight = false;
+let hasAutoSwitchedToMonitor = false;
 
 let activeGroup: "all" | "gpt" | "claude" | "other" = "all";
 let searchQuery = "";
@@ -72,6 +101,14 @@ let canSendMessage = false;
 const elModelCount = document.getElementById("model-count")!;
 const elBtnToggleCatalog = document.getElementById("btn-toggle-catalog") as HTMLButtonElement;
 const elBtnRefresh = document.getElementById("btn-refresh") as HTMLButtonElement;
+const elViewTabs = document.getElementById("view-tabs")!;
+const elTabPlayground = document.getElementById("tab-playground") as HTMLButtonElement;
+const elTabMonitor = document.getElementById("tab-monitor") as HTMLButtonElement;
+const elMonitorBadge = document.getElementById("monitor-badge")!;
+const elMonitorPanel = document.getElementById("monitor-panel")!;
+const elMonitorStatus = document.getElementById("monitor-status")!;
+const elBtnRefreshJobs = document.getElementById("btn-refresh-jobs") as HTMLButtonElement;
+const elJobsList = document.getElementById("jobs-list")!;
 const elPlaygroundPanel = document.getElementById("playground-panel")!;
 const elPinnedSection = document.getElementById("pinned-section")!;
 const elPinnedList = document.getElementById("pinned-list")!;
@@ -619,14 +656,341 @@ function renderResults(items: QueryResultItem[]): void {
   }
 }
 
+function setActiveTab(tab: "playground" | "monitor"): void {
+  if (isInlineCompareMode) return;
+  activeTab = tab;
+  elTabPlayground.classList.toggle("active", tab === "playground");
+  elTabMonitor.classList.toggle("active", tab === "monitor");
+  elPlaygroundPanel.classList.toggle("hidden", tab !== "playground");
+  elResults.classList.toggle("hidden", tab !== "playground");
+  elMonitorPanel.classList.toggle("hidden", tab !== "monitor");
+  if (tab === "monitor") {
+    elBtnToggleCatalog.classList.add("hidden");
+    void pollJobsNow();
+  } else {
+    renderModelPicker();
+  }
+}
+
+function phaseLabel(phase: string): string {
+  switch (phase) {
+    case "starting":
+      return "啟動中";
+    case "exploring":
+      return "蒐證查檔中";
+    case "synthesizing":
+      return "深度審查撰寫中";
+    case "completed":
+      return "已完成";
+    case "failed":
+      return "失敗";
+    case "cancelled":
+      return "已中止";
+    default:
+      return phase;
+  }
+}
+
+function statusLabel(status: JobSummary["status"]): string {
+  switch (status) {
+    case "running":
+      return "● 執行中";
+    case "completed":
+      return "✓ 完成";
+    case "failed":
+      return "✕ 失敗";
+    case "cancelled":
+      return "⊘ 已中止";
+  }
+}
+
+function renderJobs(jobs: JobSummary[]): void {
+  currentJobs = jobs;
+  const runningCount = jobs.filter((j) => j.status === "running").length;
+
+  if (runningCount > 0) {
+    elMonitorBadge.textContent = String(runningCount);
+    elMonitorBadge.classList.remove("hidden");
+    elMonitorBadge.classList.add("pulsing");
+    elMonitorStatus.textContent = `執行中 ${runningCount} 個任務（每 1.5 秒自動更新）`;
+    if (!hasAutoSwitchedToMonitor && !isInlineCompareMode) {
+      hasAutoSwitchedToMonitor = true;
+      setActiveTab("monitor");
+    }
+  } else if (jobs.length > 0) {
+    elMonitorBadge.textContent = String(jobs.length);
+    elMonitorBadge.classList.remove("hidden", "pulsing");
+    elMonitorStatus.textContent = `最近 ${jobs.length} 筆審查紀錄（新任務啟動時自動更新）`;
+  } else {
+    elMonitorBadge.classList.add("hidden");
+    elMonitorBadge.classList.remove("pulsing");
+    elMonitorStatus.textContent = "目前沒有進行中或最近的審查任務";
+  }
+
+  // Remember scroll position for running stream boxes so we stay pinned to bottom if already near bottom
+  const prevScrollAtBottom = new Map<string, boolean>();
+  for (const el of elJobsList.querySelectorAll<HTMLElement>("[data-stream-key]")) {
+    const key = el.dataset.streamKey!;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    prevScrollAtBottom.set(key, distFromBottom < 36);
+  }
+
+  elJobsList.innerHTML = "";
+  if (jobs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent =
+      "在主對話中呼叫 review_code 或 start_review_code 時，這裡會即時顯示模型思考過程、查閱的檔案與進度。";
+    elJobsList.appendChild(empty);
+    return;
+  }
+
+  for (const job of jobs) {
+    const card = document.createElement("article");
+    card.className = `job-card ${job.status}`;
+
+    const header = document.createElement("div");
+    header.className = "job-header";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "job-title-wrap";
+
+    const pill = document.createElement("span");
+    pill.className = `status-pill ${job.status}`;
+    pill.textContent = statusLabel(job.status);
+
+    const modelName = document.createElement("span");
+    modelName.className = "card-model";
+    modelName.textContent = job.model;
+
+    titleWrap.append(pill, modelName);
+
+    const meta = document.createElement("div");
+    meta.className = "card-meta";
+    const effortStr =
+      job.explore_effort !== job.final_effort
+        ? `${job.explore_effort}→${job.final_effort}`
+        : job.final_effort;
+    meta.textContent = [
+      job.protocol,
+      `think:${effortStr}`,
+      `${phaseLabel(job.phase)} (${job.current_step}/${job.max_steps})`,
+      `${job.elapsed_seconds.toFixed(1)}s`,
+    ].join(" · ");
+
+    header.append(titleWrap, meta);
+    card.appendChild(header);
+
+    const sub = document.createElement("div");
+    sub.className = "job-sub";
+    const repoName = job.workspace_dir.split(/[\\/]/).filter(Boolean).pop() || job.workspace_dir;
+    sub.textContent = job.focus ? `專案：${repoName} · 重點：${job.focus}` : `專案：${repoName} · Job #${job.job_id}`;
+    card.appendChild(sub);
+
+    if (job.tool_trace.length > 0) {
+      const traceLabel = document.createElement("div");
+      traceLabel.className = "section-label";
+      traceLabel.textContent = `已查閱 (${job.tool_trace.length})`;
+      card.appendChild(traceLabel);
+
+      const chips = document.createElement("div");
+      chips.className = "trace-chips";
+      for (const item of job.tool_trace) {
+        const chip = document.createElement("span");
+        chip.className = "trace-chip";
+        chip.textContent = item;
+        chips.appendChild(chip);
+      }
+      card.appendChild(chips);
+    }
+
+    if (job.live_reasoning) {
+      const details = document.createElement("details");
+      details.className = "reasoning-box";
+      if (job.status === "running") details.open = true;
+      const summary = document.createElement("summary");
+      summary.textContent =
+        job.status === "running" ? "即時思考過程 (Streaming Reasoning)" : "思考過程 (Reasoning)";
+      const pre = document.createElement("pre");
+      pre.className = "stream-pre";
+      const key = `${job.job_id}:reasoning`;
+      pre.dataset.streamKey = key;
+      pre.textContent = job.live_reasoning;
+      details.append(summary, pre);
+      card.appendChild(details);
+    }
+
+    if (job.status === "failed" && job.error) {
+      const errBox = document.createElement("div");
+      errBox.className = "card-body card-error";
+      errBox.textContent = `Error: ${job.error}`;
+      card.appendChild(errBox);
+    } else if (job.status === "running" && job.live_content) {
+      const sec = document.createElement("div");
+      sec.className = "stream-section";
+      const lbl = document.createElement("div");
+      lbl.className = "section-label";
+      lbl.textContent = "即時輸出 (Streaming)";
+      const pre = document.createElement("pre");
+      pre.className = "stream-pre";
+      pre.dataset.streamKey = `${job.job_id}:content`;
+      pre.textContent = job.live_content;
+      sec.append(lbl, pre);
+      card.appendChild(sec);
+    } else if (job.status === "completed" && job.result_text) {
+      const details = document.createElement("details");
+      details.className = "stream-section";
+      const summary = document.createElement("summary");
+      summary.className = "section-label";
+      summary.style.cursor = "pointer";
+      summary.textContent = "展開完整審查報告";
+      const body = document.createElement("div");
+      body.className = "card-body";
+      renderMarkdown(body, job.result_text);
+      details.append(summary, body);
+      card.appendChild(details);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "card-actions";
+
+    if (job.status === "running" && job.is_background) {
+      const btnCancel = document.createElement("button");
+      btnCancel.type = "button";
+      btnCancel.className = "btn btn-danger";
+      btnCancel.textContent = "中止任務";
+      btnCancel.addEventListener("click", async () => {
+        btnCancel.disabled = true;
+        btnCancel.textContent = "中止中...";
+        try {
+          const res = await app.callServerTool({
+            name: "app_cancel_job",
+            arguments: { job_id: job.job_id },
+          });
+          const { payload } = extractToolPayload(res);
+          if (payload?.jobs) renderJobs(payload.jobs);
+        } catch {
+          btnCancel.disabled = false;
+          btnCancel.textContent = "中止任務";
+        }
+      });
+      actions.appendChild(btnCancel);
+    }
+
+    const copySource = job.result_text || job.live_content;
+    if (copySource) {
+      const btnCopy = document.createElement("button");
+      btnCopy.type = "button";
+      btnCopy.className = "btn";
+      btnCopy.textContent = "複製報告";
+      btnCopy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(copySource);
+          btnCopy.textContent = "已複製 ✓";
+          setTimeout(() => (btnCopy.textContent = "複製報告"), 1500);
+        } catch {
+          btnCopy.textContent = "無法複製";
+        }
+      });
+      actions.appendChild(btnCopy);
+
+      if (canAttachContext && job.status === "completed") {
+        const btnAttach = document.createElement("button");
+        btnAttach.type = "button";
+        btnAttach.className = "btn";
+        btnAttach.textContent = "附加到對話 Context";
+        btnAttach.addEventListener("click", async () => {
+          btnAttach.disabled = true;
+          try {
+            await app.updateModelContext({
+              content: [
+                {
+                  type: "text",
+                  text: `[CLIProxy Review (${job.model})]\n\n${copySource}`,
+                  _meta: {
+                    "com.google.antigravity/ui": {
+                      label: `Review: ${job.model}`,
+                    },
+                  },
+                },
+              ],
+            });
+            btnAttach.textContent = "已附加 ✓";
+            setTimeout(() => {
+              btnAttach.textContent = "附加到對話 Context";
+              btnAttach.disabled = false;
+            }, 1800);
+          } catch {
+            btnAttach.textContent = "附加失敗";
+            btnAttach.disabled = false;
+          }
+        });
+        actions.appendChild(btnAttach);
+      }
+    }
+
+    if (actions.childElementCount > 0) {
+      card.appendChild(actions);
+    }
+
+    elJobsList.appendChild(card);
+  }
+
+  // Restore auto-scroll for active streaming boxes
+  for (const el of elJobsList.querySelectorAll<HTMLElement>("[data-stream-key]")) {
+    const key = el.dataset.streamKey!;
+    const shouldStick = prevScrollAtBottom.has(key) ? prevScrollAtBottom.get(key) : true;
+    if (shouldStick) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+}
+
+async function pollJobsNow(): Promise<void> {
+  if (pollInFlight || isInlineCompareMode) return;
+  pollInFlight = true;
+  try {
+    const res = await app.callServerTool({
+      name: "app_list_jobs",
+      arguments: {},
+    });
+    const { payload } = extractToolPayload(res);
+    if (payload && Array.isArray(payload.jobs)) {
+      renderJobs(payload.jobs);
+    }
+  } catch {
+    // Ignore transient poll errors
+  } finally {
+    pollInFlight = false;
+    scheduleNextJobPoll();
+  }
+}
+
+function scheduleNextJobPoll(): void {
+  if (isInlineCompareMode) return;
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  const hasRunning = currentJobs.some((j) => j.status === "running");
+  const delayMs = hasRunning ? 1500 : activeTab === "monitor" ? 3500 : 6000;
+  pollTimer = window.setTimeout(() => {
+    void pollJobsNow();
+  }, delayMs);
+}
+
 function applyPayload(payload: StructuredPayload | undefined): void {
   if (!payload) return;
 
   if (payload.mode === "compare") {
+    isInlineCompareMode = true;
+    elViewTabs.classList.add("hidden");
+    elMonitorPanel.classList.add("hidden");
     elPlaygroundPanel.classList.add("hidden");
     elBtnRefresh.classList.add("hidden");
     elBtnToggleCatalog.classList.add("hidden");
     elInlineBanner.classList.remove("hidden");
+    elResults.classList.remove("hidden");
     elInlinePrompt.textContent = payload.prompt || "";
     const count = payload.results?.length ?? 0;
     elModelCount.textContent = `對照 ${count} 個模型`;
@@ -634,9 +998,13 @@ function applyPayload(payload: StructuredPayload | undefined): void {
     return;
   }
 
-  elPlaygroundPanel.classList.remove("hidden");
+  isInlineCompareMode = false;
+  elViewTabs.classList.remove("hidden");
   elBtnRefresh.classList.remove("hidden");
   elInlineBanner.classList.add("hidden");
+  elPlaygroundPanel.classList.toggle("hidden", activeTab !== "playground");
+  elResults.classList.toggle("hidden", activeTab !== "playground");
+  elMonitorPanel.classList.toggle("hidden", activeTab !== "monitor");
 
   if (payload.default_protocol === "anthropic" || payload.default_protocol === "openai") {
     defaultProtocol = payload.default_protocol;
@@ -677,6 +1045,10 @@ function applyPayload(payload: StructuredPayload | undefined): void {
     }
     renderModelPicker();
     renderSelectedRows();
+  }
+
+  if (Array.isArray(payload.jobs)) {
+    renderJobs(payload.jobs);
   }
 
   if (payload.prompt) {
@@ -844,7 +1216,21 @@ elBtnToggleCatalog.addEventListener("click", () => {
 });
 
 elBtnRefresh.addEventListener("click", () => {
-  void refreshModels();
+  if (activeTab === "monitor") {
+    void pollJobsNow();
+  } else {
+    void refreshModels();
+  }
+});
+
+elBtnRefreshJobs.addEventListener("click", () => {
+  void pollJobsNow();
+});
+
+elViewTabs.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>(".view-tab");
+  const tab = btn?.dataset.tab as "playground" | "monitor" | undefined;
+  if (tab) setActiveTab(tab);
 });
 
 elBtnRun.addEventListener("click", () => {
@@ -884,8 +1270,11 @@ async function init(): Promise<void> {
   canAttachContext = Boolean(caps?.updateModelContext);
   canSendMessage = Boolean(caps?.message);
 
-  if (allModels.length === 0 && !elPlaygroundPanel.classList.contains("hidden")) {
+  if (allModels.length === 0 && !isInlineCompareMode) {
     await refreshModels();
+  }
+  if (!isInlineCompareMode) {
+    scheduleNextJobPoll();
   }
 }
 

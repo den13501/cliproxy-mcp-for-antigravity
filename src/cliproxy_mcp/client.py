@@ -49,6 +49,7 @@ class CLIProxyConfig:
     default_protocol: str = "openai"
     timeout: float = 180.0
     anthropic_version: str = "2023-06-01"
+    stream: bool = True
 
     @classmethod
     def from_env(cls) -> CLIProxyConfig:
@@ -71,6 +72,9 @@ class CLIProxyConfig:
                 f"Invalid CLIPROXY_PROTOCOL value: {protocol!r}. Expected 'openai' or 'anthropic'."
             )
 
+        stream_raw = os.environ.get("CLIPROXY_STREAM", "true").strip().lower()
+        stream = stream_raw not in {"0", "false", "no", "off"}
+
         return cls(
             base_url=normalize_base_url(base_url),
             api_key=os.environ.get("CLIPROXY_API_KEY", "").strip(),
@@ -78,6 +82,7 @@ class CLIProxyConfig:
             default_protocol=protocol,
             timeout=timeout,
             anthropic_version=os.environ.get("CLIPROXY_ANTHROPIC_VERSION", "2023-06-01").strip(),
+            stream=stream,
         )
 
 
@@ -428,6 +433,7 @@ class CLIProxyClient:
         max_steps: int = 8,
         time_budget_seconds: float | None = None,
         on_progress: Callable[[int, str, list[str]], None] | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> AgenticResponse:
         """Run a multi-step tool-calling loop over OpenAI or Anthropic protocol.
 
@@ -471,6 +477,7 @@ class CLIProxyClient:
                 max_steps=step_limit,
                 time_budget_seconds=time_budget_seconds,
                 on_progress=on_progress,
+                on_chunk=on_chunk,
             )
 
         return await self._agentic_openai(
@@ -486,7 +493,406 @@ class CLIProxyClient:
             max_steps=step_limit,
             time_budget_seconds=time_budget_seconds,
             on_progress=on_progress,
+            on_chunk=on_chunk,
         )
+
+    async def _post_openai_chat(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict[str, Any],
+        *,
+        use_stream: bool,
+        on_chunk: Callable[[str, str], None] | None = None,
+    ) -> tuple[dict[str, Any], str | None, dict[str, int] | None]:
+        """POST /chat/completions using SSE streaming (with JSON fallback) or non-streaming."""
+        if not use_stream:
+            resp = await client.post(
+                "/chat/completions",
+                headers=self._openai_headers(),
+                json=payload,
+            )
+            self._raise_for_status(resp)
+            data = resp.json()
+            return self._parse_openai_json_body(data, on_chunk=on_chunk)
+
+        stream_payload = dict(payload)
+        stream_payload["stream"] = True
+        stream_payload["stream_options"] = {"include_usage": True}
+
+        for attempt in range(2):
+            async with client.stream(
+                "POST",
+                "/chat/completions",
+                headers=self._openai_headers(),
+                json=stream_payload,
+            ) as resp:
+                if not resp.is_success:
+                    raw_body = (await resp.aread()).decode("utf-8", errors="replace").strip()
+                    if (
+                        attempt == 0
+                        and resp.status_code == 400
+                        and "stream_options" in stream_payload
+                        and ("stream_options" in raw_body.lower() or "unknown" in raw_body.lower())
+                    ):
+                        stream_payload.pop("stream_options", None)
+                        continue
+                    if len(raw_body) > 1000:
+                        raw_body = raw_body[:1000] + "... (truncated)"
+                    raise CLIProxyError(f"CLIProxy HTTP {resp.status_code}: {raw_body}")
+
+                ctype = resp.headers.get("content-type", "").lower()
+                if "application/json" in ctype and "event-stream" not in ctype:
+                    raw_body = await resp.aread()
+                    data = json.loads(raw_body)
+                    return self._parse_openai_json_body(data, on_chunk=on_chunk)
+
+                return await self._consume_openai_sse(resp, on_chunk=on_chunk)
+
+        raise CLIProxyError("OpenAI streaming request failed after retry.")
+
+    def _parse_openai_json_body(
+        self,
+        data: dict[str, Any],
+        *,
+        on_chunk: Callable[[str, str], None] | None = None,
+    ) -> tuple[dict[str, Any], str | None, dict[str, int] | None]:
+        choices = data.get("choices")
+        if not choices or not isinstance(choices, list):
+            raise CLIProxyError(f"Unexpected OpenAI response (no choices): {data!r}")
+        message = choices[0].get("message", {})
+        if on_chunk:
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            if reasoning:
+                rtext = reasoning if isinstance(reasoning, str) else self._extract_text(reasoning)
+                if rtext:
+                    on_chunk("reasoning", rtext)
+            ctext = self._extract_text(message.get("content"))
+            if ctext:
+                on_chunk("content", ctext)
+        model_name = str(data.get("model")) if data.get("model") else None
+        usage = self._normalize_usage(data.get("usage"))
+        return message, model_name, usage
+
+    async def _consume_openai_sse(
+        self,
+        resp: httpx.Response,
+        *,
+        on_chunk: Callable[[str, str], None] | None = None,
+    ) -> tuple[dict[str, Any], str | None, dict[str, int] | None]:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_by_index: dict[int, dict[str, Any]] = {}
+        model_name: str | None = None
+        usage: dict[str, int] | None = None
+
+        async for raw_line in resp.aiter_lines():
+            line = raw_line.strip()
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                event = json.loads(payload_str)
+            except json.JSONDecodeError:
+                continue
+
+            if not isinstance(event, dict):
+                continue
+            if "error" in event and event["error"]:
+                raise CLIProxyError(f"CLIProxy stream error: {event['error']}")
+
+            if event.get("model"):
+                model_name = str(event["model"])
+            if event.get("usage"):
+                parsed_usage = self._normalize_usage(event.get("usage"))
+                if parsed_usage:
+                    usage = parsed_usage
+
+            choices = event.get("choices")
+            if not isinstance(choices, list) or not choices:
+                continue
+            delta = choices[0].get("delta")
+            if not isinstance(delta, dict):
+                continue
+
+            reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning_delta:
+                rtext = (
+                    reasoning_delta
+                    if isinstance(reasoning_delta, str)
+                    else self._extract_text(reasoning_delta)
+                )
+                if rtext:
+                    reasoning_parts.append(rtext)
+                    if on_chunk:
+                        on_chunk("reasoning", rtext)
+
+            content_delta = delta.get("content")
+            if content_delta:
+                ctext = (
+                    content_delta
+                    if isinstance(content_delta, str)
+                    else self._extract_text(content_delta)
+                )
+                if ctext:
+                    content_parts.append(ctext)
+                    if on_chunk:
+                        on_chunk("content", ctext)
+
+            tc_deltas = delta.get("tool_calls")
+            if isinstance(tc_deltas, list):
+                for tc in tc_deltas:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = tc.get("index")
+                    if not isinstance(idx, int):
+                        idx = len(tool_calls_by_index)
+                    entry = tool_calls_by_index.setdefault(
+                        idx,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if tc.get("id"):
+                        entry["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        entry["type"] = str(tc["type"])
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        if fn.get("name"):
+                            entry["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += str(fn["arguments"])
+
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(content_parts),
+        }
+        if reasoning_parts:
+            message["reasoning_content"] = "".join(reasoning_parts)
+        if tool_calls_by_index:
+            message["tool_calls"] = [
+                tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)
+            ]
+        return message, model_name, usage
+
+    async def _post_anthropic_messages(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict[str, Any],
+        *,
+        use_stream: bool,
+        on_chunk: Callable[[str, str], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str], list[str], list[dict[str, Any]], str | None, dict[str, int] | None]:
+        """POST /messages using SSE streaming (with JSON fallback) or non-streaming."""
+        if not use_stream:
+            resp = await client.post(
+                "/messages",
+                headers=self._anthropic_headers(),
+                json=payload,
+            )
+            self._raise_for_status(resp)
+            data = resp.json()
+            return self._parse_anthropic_json_body(data, on_chunk=on_chunk)
+
+        stream_payload = dict(payload)
+        stream_payload["stream"] = True
+
+        async with client.stream(
+            "POST",
+            "/messages",
+            headers=self._anthropic_headers(),
+            json=stream_payload,
+        ) as resp:
+            if not resp.is_success:
+                raw_body = (await resp.aread()).decode("utf-8", errors="replace").strip()
+                if len(raw_body) > 1000:
+                    raw_body = raw_body[:1000] + "... (truncated)"
+                raise CLIProxyError(f"CLIProxy HTTP {resp.status_code}: {raw_body}")
+
+            ctype = resp.headers.get("content-type", "").lower()
+            if "application/json" in ctype and "event-stream" not in ctype:
+                raw_body = await resp.aread()
+                data = json.loads(raw_body)
+                return self._parse_anthropic_json_body(data, on_chunk=on_chunk)
+
+            return await self._consume_anthropic_sse(resp, on_chunk=on_chunk)
+
+    def _parse_anthropic_json_body(
+        self,
+        data: dict[str, Any],
+        *,
+        on_chunk: Callable[[str, str], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str], list[str], list[dict[str, Any]], str | None, dict[str, int] | None]:
+        blocks = data.get("content", [])
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_uses: list[dict[str, Any]] = []
+        normalized_blocks: list[dict[str, Any]] = []
+
+        if isinstance(blocks, list):
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                normalized_blocks.append(block)
+                btype = block.get("type")
+                if btype == "text" and isinstance(block.get("text"), str):
+                    text_parts.append(block["text"])
+                    if on_chunk and block["text"]:
+                        on_chunk("content", block["text"])
+                elif btype == "thinking" and isinstance(block.get("thinking"), str):
+                    thinking_parts.append(block["thinking"])
+                    if on_chunk and block["thinking"]:
+                        on_chunk("reasoning", block["thinking"])
+                elif btype == "tool_use":
+                    tool_uses.append(block)
+        elif isinstance(blocks, str):
+            text_parts.append(blocks)
+            normalized_blocks.append({"type": "text", "text": blocks})
+            if on_chunk and blocks:
+                on_chunk("content", blocks)
+
+        model_name = str(data.get("model")) if data.get("model") else None
+        usage = self._normalize_usage(data.get("usage"))
+        return normalized_blocks, text_parts, thinking_parts, tool_uses, model_name, usage
+
+    async def _consume_anthropic_sse(
+        self,
+        resp: httpx.Response,
+        *,
+        on_chunk: Callable[[str, str], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str], list[str], list[dict[str, Any]], str | None, dict[str, int] | None]:
+        blocks_by_index: dict[int, dict[str, Any]] = {}
+        partial_json_by_index: dict[int, list[str]] = {}
+        model_name: str | None = None
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+
+        async for raw_line in resp.aiter_lines():
+            line = raw_line.strip()
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                event = json.loads(payload_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+
+            etype = event.get("type")
+            if etype == "error":
+                raise CLIProxyError(f"CLIProxy Anthropic stream error: {event.get('error', event)}")
+
+            if etype == "message_start":
+                msg = event.get("message")
+                if isinstance(msg, dict):
+                    if msg.get("model"):
+                        model_name = str(msg["model"])
+                    raw_usage = msg.get("usage")
+                    if isinstance(raw_usage, dict):
+                        if isinstance(raw_usage.get("input_tokens"), int):
+                            input_tokens = raw_usage["input_tokens"]
+                        if isinstance(raw_usage.get("output_tokens"), int):
+                            output_tokens = raw_usage["output_tokens"]
+
+            elif etype == "content_block_start":
+                idx = event.get("index")
+                cb = event.get("content_block")
+                if isinstance(idx, int) and isinstance(cb, dict):
+                    btype = cb.get("type")
+                    if btype == "text":
+                        initial_text = str(cb.get("text") or "")
+                        blocks_by_index[idx] = {"type": "text", "text": initial_text}
+                        if on_chunk and initial_text:
+                            on_chunk("content", initial_text)
+                    elif btype == "thinking":
+                        initial_think = str(cb.get("thinking") or "")
+                        block_copy: dict[str, Any] = {"type": "thinking", "thinking": initial_think}
+                        if cb.get("signature"):
+                            block_copy["signature"] = str(cb["signature"])
+                        blocks_by_index[idx] = block_copy
+                        if on_chunk and initial_think:
+                            on_chunk("reasoning", initial_think)
+                    elif btype == "tool_use":
+                        blocks_by_index[idx] = {
+                            "type": "tool_use",
+                            "id": str(cb.get("id") or ""),
+                            "name": str(cb.get("name") or ""),
+                            "input": cb.get("input") if isinstance(cb.get("input"), dict) else {},
+                        }
+                        partial_json_by_index[idx] = []
+                    else:
+                        blocks_by_index[idx] = dict(cb)
+
+            elif etype == "content_block_delta":
+                idx = event.get("index")
+                delta = event.get("delta")
+                if isinstance(idx, int) and isinstance(delta, dict) and idx in blocks_by_index:
+                    dtype = delta.get("type")
+                    block = blocks_by_index[idx]
+                    if dtype == "text_delta" and isinstance(delta.get("text"), str):
+                        block["text"] = block.get("text", "") + delta["text"]
+                        if on_chunk and delta["text"]:
+                            on_chunk("content", delta["text"])
+                    elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                        block["thinking"] = block.get("thinking", "") + delta["thinking"]
+                        if on_chunk and delta["thinking"]:
+                            on_chunk("reasoning", delta["thinking"])
+                    elif dtype == "signature_delta" and isinstance(delta.get("signature"), str):
+                        block["signature"] = block.get("signature", "") + delta["signature"]
+                    elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                        partial_json_by_index.setdefault(idx, []).append(delta["partial_json"])
+
+            elif etype == "content_block_stop":
+                idx = event.get("index")
+                if isinstance(idx, int) and idx in partial_json_by_index and idx in blocks_by_index:
+                    raw_json = "".join(partial_json_by_index[idx]).strip()
+                    if raw_json:
+                        try:
+                            parsed = json.loads(raw_json)
+                            if isinstance(parsed, dict):
+                                blocks_by_index[idx]["input"] = parsed
+                        except json.JSONDecodeError:
+                            pass
+
+            elif etype == "message_delta":
+                raw_usage = event.get("usage")
+                if isinstance(raw_usage, dict):
+                    if isinstance(raw_usage.get("input_tokens"), int):
+                        input_tokens = raw_usage["input_tokens"]
+                    if isinstance(raw_usage.get("output_tokens"), int):
+                        output_tokens = raw_usage["output_tokens"]
+
+        ordered_blocks = [blocks_by_index[i] for i in sorted(blocks_by_index)]
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_uses: list[dict[str, Any]] = []
+        for block in ordered_blocks:
+            btype = block.get("type")
+            if btype == "text" and isinstance(block.get("text"), str):
+                text_parts.append(block["text"])
+            elif btype == "thinking" and isinstance(block.get("thinking"), str):
+                thinking_parts.append(block["thinking"])
+            elif btype == "tool_use":
+                tool_uses.append(block)
+
+        usage: dict[str, int] | None = None
+        if input_tokens is not None or output_tokens is not None:
+            usage = {}
+            if input_tokens is not None:
+                usage["input_tokens"] = input_tokens
+            if output_tokens is not None:
+                usage["output_tokens"] = output_tokens
+            if input_tokens is not None and output_tokens is not None:
+                usage["total_tokens"] = input_tokens + output_tokens
+
+        return ordered_blocks, text_parts, thinking_parts, tool_uses, model_name, usage
 
     async def _agentic_openai(
         self,
@@ -503,6 +909,7 @@ class CLIProxyClient:
         max_steps: int = 8,
         time_budget_seconds: float | None = None,
         on_progress: Callable[[int, str, list[str]], None] | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> AgenticResponse:
         openai_tools = [
             {
@@ -569,26 +976,19 @@ class CLIProxyClient:
             if effort:
                 payload["reasoning_effort"] = effort
 
-            resp = await client.post(
-                "/chat/completions",
-                headers=self._openai_headers(),
-                json=payload,
+            message, resp_model, usage = await self._post_openai_chat(
+                client,
+                payload,
+                use_stream=self.config.stream,
+                on_chunk=on_chunk,
             )
-            self._raise_for_status(resp)
-            data = resp.json()
-            final_model = str(data.get("model") or final_model)
-
-            usage = self._normalize_usage(data.get("usage"))
+            if resp_model:
+                final_model = resp_model
             if usage:
                 has_usage = True
                 total_in += usage.get("input_tokens", 0)
                 total_out += usage.get("output_tokens", 0)
 
-            choices = data.get("choices")
-            if not choices or not isinstance(choices, list):
-                raise CLIProxyError(f"Unexpected OpenAI response (no choices): {data!r}")
-
-            message = choices[0].get("message", {})
             reasoning = message.get("reasoning_content") or message.get("reasoning")
             if reasoning:
                 reasoning_parts.append(
@@ -715,6 +1115,7 @@ class CLIProxyClient:
         max_steps: int = 8,
         time_budget_seconds: float | None = None,
         on_progress: Callable[[int, str, list[str]], None] | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> AgenticResponse:
         anthropic_tools = [
             {
@@ -775,37 +1176,21 @@ class CLIProxyClient:
             elif temperature is not None:
                 payload["temperature"] = temperature
 
-            resp = await client.post(
-                "/messages",
-                headers=self._anthropic_headers(),
-                json=payload,
+            blocks, text_parts, turn_thinking, tool_uses, resp_model, usage = (
+                await self._post_anthropic_messages(
+                    client,
+                    payload,
+                    use_stream=self.config.stream,
+                    on_chunk=on_chunk,
+                )
             )
-            self._raise_for_status(resp)
-            data = resp.json()
-            final_model = str(data.get("model") or final_model)
-
-            usage = self._normalize_usage(data.get("usage"))
+            if resp_model:
+                final_model = resp_model
             if usage:
                 has_usage = True
                 total_in += usage.get("input_tokens", 0)
                 total_out += usage.get("output_tokens", 0)
-
-            blocks = data.get("content", [])
-            text_parts: list[str] = []
-            tool_uses: list[dict[str, Any]] = []
-            if isinstance(blocks, list):
-                for block in blocks:
-                    if not isinstance(block, dict):
-                        continue
-                    btype = block.get("type")
-                    if btype == "text" and isinstance(block.get("text"), str):
-                        text_parts.append(block["text"])
-                    elif btype == "thinking" and isinstance(block.get("thinking"), str):
-                        reasoning_parts.append(block["thinking"])
-                    elif btype == "tool_use":
-                        tool_uses.append(block)
-            elif isinstance(blocks, str):
-                text_parts.append(blocks)
+            reasoning_parts.extend(turn_thinking)
             return blocks, text_parts, tool_uses
 
         def _build_response(text_parts: list[str]) -> AgenticResponse:

@@ -382,11 +382,152 @@ async def test_background_review_job_manager_wait_and_cancel() -> None:
     assert cancelled.status == "cancelled"
 
 
+async def test_sse_openai_streaming_tool_calls_and_fallback(tmp_path: Path) -> None:
+    (tmp_path / "calc.py").write_text("x = 1 / 0\n", encoding="utf-8")
+    sandbox = WorkspaceSandbox(tmp_path)
+    chunks: list[tuple[str, str]] = []
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        body = json.loads(request.content)
+        assert body["stream"] is True
+
+        # First call simulates a proxy rejecting stream_options with 400
+        if call_count == 1:
+            assert "stream_options" in body
+            return httpx.Response(400, text="Unknown parameter: stream_options")
+
+        # Second call succeeds without stream_options and streams reasoning + fragmented tool_call
+        if call_count == 2:
+            assert "stream_options" not in body
+            sse = "\n".join(
+                [
+                    'data: {"model":"gpt-6.3-astra","choices":[{"delta":{"reasoning_content":"Checking "}}]}',
+                    'data: {"choices":[{"delta":{"reasoning_content":"calc.py"}}]}',
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sse_1","type":"function","function":{"name":"read_","arguments":"{\\"pa"}}]}}]}',
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"th\\":\\"calc.py\\"}"}}]}}]}',
+                    "data: [DONE]",
+                ]
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+        # Third call streams final review + usage
+        sse = "\n".join(
+            [
+                'data: {"model":"gpt-6.3-astra","choices":[{"delta":{"content":"Critical: "}}]}',
+                'data: {"choices":[{"delta":{"content":"ZeroDivisionError at calc.py:1"}}]}',
+                'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":12}}',
+                "data: [DONE]",
+            ]
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+    client = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k", stream=True),
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp = await client.agentic_chat(
+        "Review calc.py",
+        tools=READONLY_TOOL_SPECS,
+        tool_executor=sandbox.execute_tool,
+        model="gpt-6.3-astra",
+        protocol="openai",
+        max_steps=3,
+        on_chunk=lambda kind, text: chunks.append((kind, text)),
+    )
+    assert resp.tool_trace == ["read_file(calc.py)"]
+    assert resp.reasoning == "Checking calc.py"
+    assert "ZeroDivisionError" in resp.content
+    assert resp.usage == {"input_tokens": 40, "output_tokens": 12, "total_tokens": 52}
+    assert ("reasoning", "Checking ") in chunks
+    assert ("content", "Critical: ") in chunks
+
+
+async def test_sse_anthropic_streaming_thinking_signature_and_tool_use(tmp_path: Path) -> None:
+    (tmp_path / "sec.py").write_text("SECRET = '123'\n", encoding="utf-8")
+    sandbox = WorkspaceSandbox(tmp_path)
+    chunks: list[tuple[str, str]] = []
+    turn = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content)
+        assert body["stream"] is True
+
+        if turn == 1:
+            sse = "\n".join(
+                [
+                    'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":55,"output_tokens":0}}}',
+                    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+                    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Inspecting sec.py"}}',
+                    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc123"}}',
+                    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+                    'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_sse_1","name":"read_file","input":{}}}',
+                    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":"}}',
+                    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\\"sec.py\\"}"}}',
+                    'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}',
+                    'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":18}}',
+                ]
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+        # Verify signed thinking block was faithfully preserved in turn 2 history
+        assistant_blocks = body["messages"][1]["content"]
+        assert assistant_blocks[0] == {
+            "type": "thinking",
+            "thinking": "Inspecting sec.py",
+            "signature": "sig_abc123",
+        }
+        sse = "\n".join(
+            [
+                'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":90,"output_tokens":0}}}',
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"High: hardcoded secret in sec.py:1"}}',
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+                'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":15}}',
+            ]
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+    client = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k", stream=True),
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp = await client.agentic_chat(
+        "Audit sec.py",
+        tools=READONLY_TOOL_SPECS,
+        tool_executor=sandbox.execute_tool,
+        model="claude-opus-5-5",
+        protocol="anthropic",
+        reasoning_effort="medium",
+        max_steps=3,
+        on_chunk=lambda kind, text: chunks.append((kind, text)),
+    )
+    assert resp.tool_trace == ["read_file(sec.py)"]
+    assert resp.reasoning == "Inspecting sec.py"
+    assert "hardcoded secret" in resp.content
+    assert resp.usage == {"input_tokens": 145, "output_tokens": 33, "total_tokens": 178}
+    assert ("reasoning", "Inspecting sec.py") in chunks
+
+
 async def test_review_code_tool_registered() -> None:
     from cliproxy_mcp.server import mcp
 
     tools = {t.name: t for t in await mcp.list_tools()}
-    assert {"review_code", "start_review_code", "get_review_result"} <= set(tools)
+    assert {
+        "review_code",
+        "start_review_code",
+        "get_review_result",
+        "app_list_jobs",
+        "app_cancel_job",
+    } <= set(tools)
     assert "workspace_dir" in tools["review_code"].input_schema["required"]
     assert "workspace_dir" in tools["start_review_code"].input_schema["required"]
     assert "job_id" in tools["get_review_result"].input_schema["required"]
+    assert tools["app_list_jobs"].meta["ui"]["visibility"] == ["app"]
+    assert tools["app_cancel_job"].meta["ui"]["visibility"] == ["app"]

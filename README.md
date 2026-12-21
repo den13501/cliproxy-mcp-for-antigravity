@@ -13,7 +13,8 @@
 - `chat_with_model(messages, ...)`：向指定模型發送多輪對話。
 - `compare_models(prompt, models, ...)`：平行同時詢問多個模型，並在對話中渲染互動式並排對照卡片。
 - `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，出現在 Antigravity 的**右側面板 `+` 選單**中：
-  - 支援星號釘選常用模型、摺疊全部清單、搜尋與分類篩選
+  - **即時監控分頁（Live Monitor）**：當主對話執行 `review_code` 或 `start_review_code` 時，即時顯示任務進度、目前階段（蒐證查檔中 / 深度審查中）、查閱過的檔案軌跡、**SSE 即時串流思考過程與輸出片段**，並支援一鍵中止背景任務
+  - **Playground 分頁**：支援星號釘選常用模型、摺疊全部清單、搜尋與分類篩選
   - **每個已選模型各自獨立設定協定（`openai` / `anthropic`）與思考強度（`off / low / medium / high / xhigh`，預設 `medium`）**，自動記憶於本機 `~/.gemini/config/cliproxy_prefs.json`
   - 自動偵測 CLIProxy 回報的 `context_window` 與 `max_output_tokens` 並顯示每次回覆的實際 token 用量
   - 回覆支援 Markdown 排版、程式碼區塊一鍵複製、推理過程折疊，以及一鍵附加到對話 Context 或送到對話討論
@@ -27,6 +28,7 @@
 | `CLIPROXY_DEFAULT_MODEL` | ❌ | `""` | 未指定 `model` 時的預設模型（例如 `gpt-6.3-astra`） |
 | `CLIPROXY_PROTOCOL` | ❌ | `openai` | 預設協定：`openai` 或 `anthropic`（單次呼叫時仍可用 `protocol` 參數覆蓋） |
 | `CLIPROXY_TIMEOUT` | ❌ | `180` | 請求逾時秒數（推理模型建議設 180 秒以上） |
+| `CLIPROXY_STREAM` | ❌ | `true` | 是否啟用 SSE 串流接收審查思考過程與輸出（設為 `false` 可切回非串流模式） |
 
 ## 在 Antigravity 中設定
 
