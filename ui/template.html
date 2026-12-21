@@ -16,53 +16,45 @@
         <span id="model-count" class="badge">Loading...</span>
       </div>
       <div class="header-actions">
-        <button id="btn-refresh" class="btn btn-ghost" type="button" title="重新整理模型清單">↻ 更新模型</button>
+        <button id="btn-toggle-catalog" class="btn btn-ghost hidden" type="button">展開全部模型</button>
+        <button id="btn-refresh" class="btn btn-ghost" type="button" title="重新整理模型清單">↻</button>
       </div>
     </header>
 
     <section id="playground-panel" class="panel">
-      <div class="picker-bar">
-        <input id="model-search" class="input" type="search" placeholder="搜尋模型（例如 astra, claude, deepseek）..." />
-        <div class="filter-pills" id="filter-pills">
-          <button class="pill active" data-group="all" type="button">全部</button>
-          <button class="pill" data-group="gpt" type="button">GPT</button>
-          <button class="pill" data-group="claude" type="button">Claude</button>
-          <button class="pill" data-group="other" type="button">其他</button>
-        </div>
+      <div id="pinned-section" class="pinned-section hidden">
+        <div class="section-label">★ 常用模型（點擊選取／取消）</div>
+        <div id="pinned-list" class="chip-grid"></div>
       </div>
 
-      <div id="selected-bar" class="selected-bar hidden"></div>
-      <div id="model-list" class="model-list" aria-label="Available models"></div>
+      <div id="catalog-section" class="catalog-section">
+        <div class="picker-bar">
+          <input id="model-search" class="input" type="search" placeholder="搜尋模型（例如 astra, opus, deepseek）..." />
+          <div class="filter-pills" id="filter-pills">
+            <button class="pill active" data-group="all" type="button">全部</button>
+            <button class="pill" data-group="gpt" type="button">GPT</button>
+            <button class="pill" data-group="claude" type="button">Claude</button>
+            <button class="pill" data-group="other" type="button">其他</button>
+          </div>
+        </div>
+        <div id="model-list" class="model-list" aria-label="Available models"></div>
+      </div>
+
+      <div id="selected-section" class="selected-section hidden">
+        <div class="section-label">已選模型設定（自動記憶各模型預設協定與思考強度）</div>
+        <div id="selected-rows" class="selected-rows"></div>
+      </div>
 
       <div class="controls-row">
-        <label class="field">
-          <span>Reasoning</span>
-          <select id="reasoning-select" class="select">
-            <option value="">預設</option>
-            <option value="low">low</option>
-            <option value="medium" selected>medium</option>
-            <option value="high">high</option>
-            <option value="xhigh">xhigh</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Protocol</span>
-          <select id="protocol-select" class="select">
-            <option value="auto" selected>auto</option>
-            <option value="openai">openai</option>
-            <option value="anthropic">anthropic</option>
-          </select>
-        </label>
         <label class="checkbox-field">
           <input id="show-reasoning" type="checkbox" />
           <span>顯示推理過程</span>
         </label>
+        <details class="system-details">
+          <summary>System Prompt（選填）</summary>
+          <textarea id="system-input" class="textarea textarea-sm" rows="2" placeholder="輸入系統指令..."></textarea>
+        </details>
       </div>
-
-      <details class="system-details">
-        <summary>System Prompt（選填）</summary>
-        <textarea id="system-input" class="textarea textarea-sm" rows="2" placeholder="輸入系統指令..."></textarea>
-      </details>
 
       <div class="composer">
         <textarea id="prompt-input" class="textarea" rows="3" placeholder="輸入要問 CLIProxy 模型的問題...（Ctrl + Enter 送出）"></textarea>

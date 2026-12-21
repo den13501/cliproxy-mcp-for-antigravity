@@ -8,7 +8,11 @@
 - `ask_model(prompt, model?, system_prompt?, temperature?, max_tokens?, reasoning_effort?, protocol?, include_reasoning?)`：向指定模型發送單輪提問。
 - `chat_with_model(messages, ...)`：向指定模型發送多輪對話。
 - `compare_models(prompt, models, ...)`：平行同時詢問多個模型，並在對話中渲染互動式並排對照卡片。
-- `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，會同時出現在 Antigravity 的**右側面板 `+` 選單**與**左側邊欄**，支援搜尋與多選模型、調整 `reasoning_effort`／協定、檢視推理過程，並一鍵將回覆附加到對話 Context。
+- `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，出現在 Antigravity 的**右側面板 `+` 選單**中：
+  - 支援星號釘選常用模型、摺疊全部清單、搜尋與分類篩選
+  - **每個已選模型各自獨立設定協定（`openai` / `anthropic`）與思考強度（`off / low / medium / high / xhigh`，預設 `medium`）**，自動記憶於本機 `~/.gemini/config/cliproxy_prefs.json`
+  - 自動偵測 CLIProxy 回報的 `context_window` 與 `max_output_tokens` 並顯示每次回覆的實際 token 用量
+  - 回覆支援 Markdown 排版、程式碼區塊一鍵複製、推理過程折疊，以及一鍵附加到對話 Context 或送到對話討論
 
 ## 環境變數
 

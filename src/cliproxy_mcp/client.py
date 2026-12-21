@@ -8,6 +8,29 @@ from typing import Any
 
 import httpx
 
+ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {
+    "low": 2048,
+    "medium": 6000,
+    "high": 12000,
+    "xhigh": 24000,
+}
+
+CONTEXT_WINDOW_KEYS = (
+    "context_window",
+    "context_length",
+    "max_context_length",
+    "max_context_tokens",
+    "input_token_limit",
+    "max_input_tokens",
+)
+
+MAX_OUTPUT_KEYS = (
+    "max_output_tokens",
+    "max_completion_tokens",
+    "output_token_limit",
+    "max_tokens",
+)
+
 
 class CLIProxyError(RuntimeError):
     """Raised when CLIProxy returns an error or an unexpected payload."""
@@ -63,6 +86,40 @@ def normalize_base_url(url: str) -> str:
     return cleaned
 
 
+def _extract_positive_int(item: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    """Search top-level and common nested metadata dicts for a positive integer limit."""
+    containers: list[dict[str, Any]] = [item]
+    for nested_key in ("limits", "metadata", "capabilities", "architecture", "top_provider"):
+        nested = item.get(nested_key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+
+    for container in containers:
+        for key in keys:
+            val = container.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+    return None
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    """Metadata reported by CLIProxy `/v1/models` for a single model."""
+
+    id: str
+    owned_by: str | None = None
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "owned_by": self.owned_by,
+            "context_window": self.context_window,
+            "max_output_tokens": self.max_output_tokens,
+        }
+
+
 @dataclass(frozen=True)
 class ModelResponse:
     """Normalized response from either OpenAI or Anthropic endpoints."""
@@ -108,8 +165,8 @@ class CLIProxyClient:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
 
-    async def list_models(self, filter_text: str | None = None) -> list[str]:
-        """Fetch available model IDs from `GET /v1/models`."""
+    async def list_model_details(self, filter_text: str | None = None) -> list[ModelInfo]:
+        """Fetch available models and any reported context/output token limits from `GET /v1/models`."""
         async with self._build_client() as client:
             resp = await client.get("/models", headers=self._openai_headers())
         self._raise_for_status(resp)
@@ -119,18 +176,29 @@ class CLIProxyClient:
         if not isinstance(raw_items, list):
             raise CLIProxyError(f"Unexpected /models response format: {data!r}")
 
-        models: list[str] = []
+        by_id: dict[str, ModelInfo] = {}
         for item in raw_items:
             if isinstance(item, dict) and "id" in item:
-                models.append(str(item["id"]))
+                model_id = str(item["id"])
+                owned_by = item.get("owned_by")
+                by_id[model_id] = ModelInfo(
+                    id=model_id,
+                    owned_by=str(owned_by) if isinstance(owned_by, str) and owned_by else None,
+                    context_window=_extract_positive_int(item, CONTEXT_WINDOW_KEYS),
+                    max_output_tokens=_extract_positive_int(item, MAX_OUTPUT_KEYS),
+                )
             elif isinstance(item, str):
-                models.append(item)
+                by_id[item] = ModelInfo(id=item)
 
-        models = sorted(set(models))
+        infos = sorted(by_id.values(), key=lambda m: m.id)
         if filter_text:
             needle = filter_text.strip().lower()
-            models = [m for m in models if needle in m.lower()]
-        return models
+            infos = [m for m in infos if needle in m.id.lower()]
+        return infos
+
+    async def list_models(self, filter_text: str | None = None) -> list[str]:
+        """Fetch available model IDs from `GET /v1/models`."""
+        return [info.id for info in await self.list_model_details(filter_text=filter_text)]
 
     async def chat(
         self,
@@ -159,6 +227,12 @@ class CLIProxyClient:
                 f"Unsupported protocol {resolved_protocol!r}. Use 'auto', 'openai', or 'anthropic'."
             )
 
+        effort = (reasoning_effort or "").strip().lower()
+        if effort in {"", "off", "none"}:
+            normalized_effort: str | None = None
+        else:
+            normalized_effort = effort
+
         if resolved_protocol == "anthropic":
             return await self._chat_anthropic(
                 target_model,
@@ -166,6 +240,7 @@ class CLIProxyClient:
                 system_prompt=system_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                reasoning_effort=normalized_effort,
             )
 
         return await self._chat_openai(
@@ -174,7 +249,7 @@ class CLIProxyClient:
             system_prompt=system_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=normalized_effort,
         )
 
     async def _chat_openai(
@@ -222,12 +297,13 @@ class CLIProxyClient:
         if reasoning is not None and not isinstance(reasoning, str):
             reasoning = self._extract_text(reasoning)
 
+        usage = self._normalize_usage(data.get("usage"))
         return ModelResponse(
             model=str(data.get("model") or model),
             protocol="openai",
             content=content,
             reasoning=reasoning,
-            usage=data.get("usage"),
+            usage=usage,
         )
 
     async def _chat_anthropic(
@@ -238,6 +314,7 @@ class CLIProxyClient:
         system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> ModelResponse:
         system_parts: list[str] = []
         if system_prompt:
@@ -252,15 +329,24 @@ class CLIProxyClient:
             else:
                 filtered_messages.append({"role": role, "content": content})
 
+        resolved_max_tokens = max_tokens or 4096
         payload: dict[str, Any] = {
             "model": model,
             "messages": filtered_messages,
-            "max_tokens": max_tokens or 4096,
+            "max_tokens": resolved_max_tokens,
         }
+
+        if reasoning_effort and reasoning_effort in ANTHROPIC_THINKING_BUDGETS:
+            budget = ANTHROPIC_THINKING_BUDGETS[reasoning_effort]
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            if payload["max_tokens"] <= budget:
+                payload["max_tokens"] = budget + 4096
+        elif temperature is not None:
+            # Anthropic disallows non-1 temperature when extended thinking is enabled.
+            payload["temperature"] = temperature
+
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
-        if temperature is not None:
-            payload["temperature"] = temperature
 
         async with self._build_client() as client:
             resp = await client.post(
@@ -286,13 +372,37 @@ class CLIProxyClient:
         elif isinstance(blocks, str):
             text_parts.append(blocks)
 
+        usage = self._normalize_usage(data.get("usage"))
         return ModelResponse(
             model=str(data.get("model") or model),
             protocol="anthropic",
             content="\n".join(text_parts).strip(),
             reasoning="\n".join(thinking_parts).strip() or None,
-            usage=data.get("usage"),
+            usage=usage,
         )
+
+    @staticmethod
+    def _normalize_usage(raw_usage: Any) -> dict[str, int] | None:
+        if not isinstance(raw_usage, dict):
+            return None
+        input_tokens = raw_usage.get("input_tokens")
+        if input_tokens is None:
+            input_tokens = raw_usage.get("prompt_tokens")
+        output_tokens = raw_usage.get("output_tokens")
+        if output_tokens is None:
+            output_tokens = raw_usage.get("completion_tokens")
+        total_tokens = raw_usage.get("total_tokens")
+        if total_tokens is None and isinstance(input_tokens, int) and isinstance(output_tokens, int):
+            total_tokens = input_tokens + output_tokens
+
+        normalized: dict[str, int] = {}
+        if isinstance(input_tokens, int):
+            normalized["input_tokens"] = input_tokens
+        if isinstance(output_tokens, int):
+            normalized["output_tokens"] = output_tokens
+        if isinstance(total_tokens, int):
+            normalized["total_tokens"] = total_tokens
+        return normalized or None
 
     @staticmethod
     def _extract_text(content: Any) -> str:

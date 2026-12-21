@@ -4,51 +4,90 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
+type Protocol = "openai" | "anthropic";
+type ReasoningEffort = "off" | "low" | "medium" | "high" | "xhigh";
+
+interface ModelInfoItem {
+  id: string;
+  owned_by?: string | null;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+}
+
+interface ModelSetting {
+  protocol: Protocol;
+  reasoning_effort: ReasoningEffort;
+  max_tokens?: number | null;
+}
+
+interface PreferencesData {
+  pinned_models: string[];
+  model_settings: Record<string, Partial<ModelSetting>>;
+}
+
+interface UsageData {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+}
+
 interface QueryResultItem {
   model: string;
   protocol?: string;
+  reasoning_effort?: string;
   elapsed?: number;
   content?: string;
   reasoning?: string | null;
+  usage?: UsageData | null;
   error?: string | null;
 }
 
 interface StructuredPayload {
   mode?: "playground" | "compare";
-  models?: string[];
+  models?: Array<ModelInfoItem | string>;
   default_model?: string;
   default_protocol?: string;
+  preferences?: PreferencesData;
   prompt?: string;
   results?: QueryResultItem[];
-  error?: string;
+  error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "0.1.0" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "0.2.0" }, {});
 
-let allModels: string[] = [];
+let allModels: ModelInfoItem[] = [];
+let modelById = new Map<string, ModelInfoItem>();
+let pinnedModels: string[] = [];
+let modelSettings: Record<string, ModelSetting> = {};
 let selectedModels: string[] = [];
+let defaultProtocol: Protocol = "openai";
+
 let activeGroup: "all" | "gpt" | "claude" | "other" = "all";
 let searchQuery = "";
+let catalogExpanded = true;
 let isRunning = false;
 let canAttachContext = false;
 let canSendMessage = false;
 
 const elModelCount = document.getElementById("model-count")!;
+const elBtnToggleCatalog = document.getElementById("btn-toggle-catalog") as HTMLButtonElement;
+const elBtnRefresh = document.getElementById("btn-refresh") as HTMLButtonElement;
 const elPlaygroundPanel = document.getElementById("playground-panel")!;
-const elInlineBanner = document.getElementById("inline-banner")!;
-const elInlinePrompt = document.getElementById("inline-prompt")!;
+const elPinnedSection = document.getElementById("pinned-section")!;
+const elPinnedList = document.getElementById("pinned-list")!;
+const elCatalogSection = document.getElementById("catalog-section")!;
 const elModelSearch = document.getElementById("model-search") as HTMLInputElement;
 const elFilterPills = document.getElementById("filter-pills")!;
-const elSelectedBar = document.getElementById("selected-bar")!;
 const elModelList = document.getElementById("model-list")!;
-const elReasoningSelect = document.getElementById("reasoning-select") as HTMLSelectElement;
-const elProtocolSelect = document.getElementById("protocol-select") as HTMLSelectElement;
+const elSelectedSection = document.getElementById("selected-section")!;
+const elSelectedRows = document.getElementById("selected-rows")!;
 const elShowReasoning = document.getElementById("show-reasoning") as HTMLInputElement;
 const elSystemInput = document.getElementById("system-input") as HTMLTextAreaElement;
 const elPromptInput = document.getElementById("prompt-input") as HTMLTextAreaElement;
 const elStatusText = document.getElementById("status-text")!;
 const elBtnRun = document.getElementById("btn-run") as HTMLButtonElement;
-const elBtnRefresh = document.getElementById("btn-refresh") as HTMLButtonElement;
+const elInlineBanner = document.getElementById("inline-banner")!;
+const elInlinePrompt = document.getElementById("inline-prompt")!;
 const elResults = document.getElementById("results")!;
 
 function classifyModel(id: string): "gpt" | "claude" | "other" {
@@ -62,50 +101,131 @@ function classifyModel(id: string): "gpt" | "claude" | "other" {
   return "other";
 }
 
-function renderSelectedBar(): void {
-  elSelectedBar.innerHTML = "";
-  if (selectedModels.length === 0) {
-    elSelectedBar.classList.add("hidden");
-    elStatusText.textContent = "請選擇 1 個或多個模型";
-    return;
-  }
-  elSelectedBar.classList.remove("hidden");
-  const label = document.createElement("span");
-  label.textContent = `已選 (${selectedModels.length})：`;
-  elSelectedBar.appendChild(label);
+function inferProtocol(id: string): Protocol {
+  if (classifyModel(id) === "claude") return "anthropic";
+  return defaultProtocol;
+}
 
-  for (const id of selectedModels) {
-    const tag = document.createElement("button");
-    tag.type = "button";
-    tag.className = "selected-tag";
-    tag.textContent = `${id} ×`;
-    tag.addEventListener("click", () => toggleModel(id));
-    elSelectedBar.appendChild(tag);
-  }
-  if (!isRunning) {
-    elStatusText.textContent =
-      selectedModels.length > 1
-        ? `將平行查詢 ${selectedModels.length} 個模型`
-        : `目標模型：${selectedModels[0]}`;
+function getSettingForModel(id: string): ModelSetting {
+  const existing = modelSettings[id];
+  if (existing) return existing;
+  const inferred: ModelSetting = {
+    protocol: inferProtocol(id),
+    reasoning_effort: "medium",
+  };
+  modelSettings[id] = inferred;
+  return inferred;
+}
+
+function formatTokenShort(val: number | null | undefined): string | null {
+  if (!val || val <= 0) return null;
+  if (val >= 1_000_000 && val % 1_000_000 === 0) return `${val / 1_000_000}M`;
+  if (val >= 1000 && val % 1000 === 0) return `${val / 1000}k`;
+  if (val >= 1024 && val % 1024 === 0) return `${val / 1024}K`;
+  return String(val);
+}
+
+function formatLimitsLabel(info: ModelInfoItem | undefined): string {
+  if (!info) return "";
+  const parts: string[] = [];
+  const ctx = formatTokenShort(info.context_window);
+  const out = formatTokenShort(info.max_output_tokens);
+  if (ctx) parts.push(`ctx ${ctx}`);
+  if (out) parts.push(`max_out ${out}`);
+  return parts.join(" · ");
+}
+
+async function persistPreferences(): Promise<void> {
+  try {
+    await app.callServerTool({
+      name: "app_save_preferences",
+      arguments: {
+        pinned_models: pinnedModels,
+        model_settings: modelSettings,
+      },
+    });
+  } catch {
+    // Non-fatal: keep in-memory state even if save fails.
   }
 }
 
-function toggleModel(id: string): void {
+function togglePin(id: string): void {
+  if (pinnedModels.includes(id)) {
+    pinnedModels = pinnedModels.filter((m) => m !== id);
+  } else {
+    pinnedModels = [...pinnedModels, id];
+  }
+  if (pinnedModels.length === 0) {
+    catalogExpanded = true;
+  }
+  renderModelPicker();
+  void persistPreferences();
+}
+
+function toggleSelectModel(id: string): void {
   if (selectedModels.includes(id)) {
     selectedModels = selectedModels.filter((m) => m !== id);
   } else {
+    getSettingForModel(id);
     selectedModels = [...selectedModels, id];
   }
-  renderSelectedBar();
-  renderModelList();
+  renderModelPicker();
+  renderSelectedRows();
 }
 
-function renderModelList(): void {
+function createModelChip(id: string): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = selectedModels.includes(id) ? "model-chip-wrap selected" : "model-chip-wrap";
+
+  const info = modelById.get(id);
+  const limits = formatLimitsLabel(info);
+  if (limits) wrap.title = limits;
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "model-chip-btn";
+  btn.textContent = id;
+  btn.addEventListener("click", () => toggleSelectModel(id));
+
+  const star = document.createElement("button");
+  star.type = "button";
+  const isPinned = pinnedModels.includes(id);
+  star.className = isPinned ? "star-btn pinned" : "star-btn";
+  star.textContent = isPinned ? "★" : "☆";
+  star.title = isPinned ? "取消釘選" : "釘選到常用";
+  star.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePin(id);
+  });
+
+  wrap.append(btn, star);
+  return wrap;
+}
+
+function renderModelPicker(): void {
+  // Pinned bar
+  const validPinned = pinnedModels.filter((id) => modelById.has(id));
+  elPinnedList.innerHTML = "";
+  if (validPinned.length > 0) {
+    elPinnedSection.classList.remove("hidden");
+    elBtnToggleCatalog.classList.remove("hidden");
+    elBtnToggleCatalog.textContent = catalogExpanded ? "收合全部模型" : `展開全部 (${allModels.length})`;
+    for (const id of validPinned) {
+      elPinnedList.appendChild(createModelChip(id));
+    }
+  } else {
+    elPinnedSection.classList.add("hidden");
+    elBtnToggleCatalog.classList.add("hidden");
+    catalogExpanded = true;
+  }
+
+  // Catalog section
+  elCatalogSection.classList.toggle("hidden", !catalogExpanded);
   elModelList.innerHTML = "";
   const needle = searchQuery.trim().toLowerCase();
-  const visible = allModels.filter((id) => {
-    if (activeGroup !== "all" && classifyModel(id) !== activeGroup) return false;
-    if (needle && !id.toLowerCase().includes(needle)) return false;
+  const visible = allModels.filter((m) => {
+    if (activeGroup !== "all" && classifyModel(m.id) !== activeGroup) return false;
+    if (needle && !m.id.toLowerCase().includes(needle)) return false;
     return true;
   });
 
@@ -117,21 +237,248 @@ function renderModelList(): void {
     return;
   }
 
-  for (const id of visible) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = selectedModels.includes(id) ? "model-chip selected" : "model-chip";
-    btn.textContent = id;
-    btn.addEventListener("click", () => toggleModel(id));
-    elModelList.appendChild(btn);
+  for (const m of visible) {
+    elModelList.appendChild(createModelChip(m.id));
+  }
+}
+
+function renderSelectedRows(): void {
+  elSelectedRows.innerHTML = "";
+  if (selectedModels.length === 0) {
+    elSelectedSection.classList.add("hidden");
+    if (!isRunning) elStatusText.textContent = "請選擇 1 個或多個模型";
+    return;
+  }
+
+  elSelectedSection.classList.remove("hidden");
+  for (const id of selectedModels) {
+    const setting = getSettingForModel(id);
+    const info = modelById.get(id);
+    const limits = formatLimitsLabel(info);
+
+    const row = document.createElement("div");
+    row.className = "selected-row";
+
+    const infoCol = document.createElement("div");
+    infoCol.className = "selected-row-info";
+    const nameEl = document.createElement("span");
+    nameEl.className = "selected-row-name";
+    nameEl.textContent = id;
+    infoCol.appendChild(nameEl);
+
+    if (limits) {
+      const limEl = document.createElement("span");
+      limEl.className = "selected-row-limits";
+      limEl.textContent = limits;
+      infoCol.appendChild(limEl);
+    }
+
+    const controls = document.createElement("div");
+    controls.className = "selected-row-controls";
+
+    const protoSelect = document.createElement("select");
+    protoSelect.className = "select select-compact";
+    protoSelect.title = "API 協定";
+    for (const p of ["openai", "anthropic"] as const) {
+      const opt = document.createElement("option");
+      opt.value = p;
+      opt.textContent = p;
+      if (setting.protocol === p) opt.selected = true;
+      protoSelect.appendChild(opt);
+    }
+    protoSelect.addEventListener("change", () => {
+      modelSettings[id] = { ...getSettingForModel(id), protocol: protoSelect.value as Protocol };
+      void persistPreferences();
+    });
+
+    const effortSelect = document.createElement("select");
+    effortSelect.className = "select select-compact";
+    effortSelect.title = "思考強度";
+    const effortLabels: Array<[ReasoningEffort, string]> = [
+      ["off", "思考: 關"],
+      ["low", "思考: low"],
+      ["medium", "思考: med"],
+      ["high", "思考: high"],
+      ["xhigh", "思考: xhigh"],
+    ];
+    for (const [val, label] of effortLabels) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      if (setting.reasoning_effort === val) opt.selected = true;
+      effortSelect.appendChild(opt);
+    }
+    effortSelect.addEventListener("change", () => {
+      modelSettings[id] = {
+        ...getSettingForModel(id),
+        reasoning_effort: effortSelect.value as ReasoningEffort,
+      };
+      void persistPreferences();
+    });
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn-remove";
+    removeBtn.textContent = "×";
+    removeBtn.title = "移除";
+    removeBtn.addEventListener("click", () => toggleSelectModel(id));
+
+    controls.append(protoSelect, effortSelect, removeBtn);
+    row.append(infoCol, controls);
+    elSelectedRows.appendChild(row);
+  }
+
+  if (!isRunning) {
+    elStatusText.textContent =
+      selectedModels.length > 1
+        ? `將平行查詢 ${selectedModels.length} 個模型`
+        : `目標模型：${selectedModels[0]}`;
+  }
+}
+
+/** Safe, lightweight DOM-based Markdown renderer (headings, lists, inline code, bold, fenced code blocks). */
+function appendInlineMarkdown(parent: HTMLElement, text: string): void {
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = token.slice(1, -1);
+      parent.appendChild(code);
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      parent.appendChild(strong);
+    }
+    lastIndex = match.index + token.length;
+  }
+  if (lastIndex < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function renderMarkdown(container: HTMLElement, source: string): void {
+  container.innerHTML = "";
+  container.classList.add("md");
+
+  const segments = source.split(/(```[\s\S]*?```)/g);
+  for (const segment of segments) {
+    if (!segment) continue;
+
+    if (segment.startsWith("```") && segment.endsWith("```")) {
+      const inner = segment.slice(3, -3);
+      const nlIdx = inner.indexOf("\n");
+      const lang = nlIdx >= 0 ? inner.slice(0, nlIdx).trim() : "";
+      const codeText = (nlIdx >= 0 ? inner.slice(nlIdx + 1) : inner).replace(/\n$/, "");
+
+      const box = document.createElement("div");
+      box.className = "code-block";
+
+      const bar = document.createElement("div");
+      bar.className = "code-block-header";
+      const langSpan = document.createElement("span");
+      langSpan.textContent = lang || "code";
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn-copy-code";
+      copyBtn.textContent = "複製程式碼";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(codeText);
+          copyBtn.textContent = "已複製 ✓";
+          setTimeout(() => (copyBtn.textContent = "複製程式碼"), 1500);
+        } catch {
+          copyBtn.textContent = "無法複製";
+        }
+      });
+
+      bar.append(langSpan, copyBtn);
+      const pre = document.createElement("pre");
+      const codeEl = document.createElement("code");
+      codeEl.textContent = codeText;
+      pre.appendChild(codeEl);
+      box.append(bar, pre);
+      container.appendChild(box);
+      continue;
+    }
+
+    const lines = segment.split(/\r?\n/);
+    let currentList: HTMLUListElement | HTMLOListElement | null = null;
+    let paragraphLines: string[] = [];
+
+    const flushParagraph = (): void => {
+      if (paragraphLines.length === 0) return;
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, paragraphLines.join("\n"));
+      container.appendChild(p);
+      paragraphLines = [];
+    };
+
+    const flushList = (): void => {
+      currentList = null;
+    };
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        flushParagraph();
+        flushList();
+        continue;
+      }
+
+      const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+      if (headingMatch) {
+        flushParagraph();
+        flushList();
+        const level = headingMatch[1].length;
+        const h = document.createElement(`h${level}`);
+        appendInlineMarkdown(h, headingMatch[2]);
+        container.appendChild(h);
+        continue;
+      }
+
+      const ulMatch = /^[-*]\s+(.+)$/.exec(trimmed);
+      if (ulMatch) {
+        flushParagraph();
+        if (!currentList || currentList.tagName !== "UL") {
+          currentList = document.createElement("ul");
+          container.appendChild(currentList);
+        }
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, ulMatch[1]);
+        currentList.appendChild(li);
+        continue;
+      }
+
+      const olMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
+      if (olMatch) {
+        flushParagraph();
+        if (!currentList || currentList.tagName !== "OL") {
+          currentList = document.createElement("ol");
+          container.appendChild(currentList);
+        }
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, olMatch[1]);
+        currentList.appendChild(li);
+        continue;
+      }
+
+      flushList();
+      paragraphLines.push(line);
+    }
+    flushParagraph();
   }
 }
 
 function renderResults(items: QueryResultItem[]): void {
   elResults.innerHTML = "";
-  if (items.length === 0) {
-    return;
-  }
+  if (items.length === 0) return;
 
   for (const item of items) {
     const card = document.createElement("article");
@@ -148,7 +495,13 @@ function renderResults(items: QueryResultItem[]): void {
     meta.className = "card-meta";
     const parts: string[] = [];
     if (item.protocol) parts.push(item.protocol);
+    if (item.reasoning_effort && item.reasoning_effort !== "off") {
+      parts.push(`think:${item.reasoning_effort}`);
+    }
     if (typeof item.elapsed === "number") parts.push(`${item.elapsed.toFixed(1)}s`);
+    if (item.usage && (item.usage.input_tokens || item.usage.output_tokens)) {
+      parts.push(`${item.usage.input_tokens ?? "?"}→${item.usage.output_tokens ?? "?"} tok`);
+    }
     meta.textContent = parts.join(" · ");
 
     header.append(title, meta);
@@ -167,8 +520,13 @@ function renderResults(items: QueryResultItem[]): void {
     }
 
     const body = document.createElement("div");
-    body.className = item.error ? "card-body card-error" : "card-body";
-    body.textContent = item.error ? `Error: ${item.error}` : item.content || "(empty response)";
+    if (item.error) {
+      body.className = "card-body card-error";
+      body.textContent = `Error: ${item.error}`;
+    } else {
+      body.className = "card-body";
+      renderMarkdown(body, item.content || "(empty response)");
+    }
     card.appendChild(body);
 
     if (!item.error && item.content) {
@@ -267,6 +625,7 @@ function applyPayload(payload: StructuredPayload | undefined): void {
   if (payload.mode === "compare") {
     elPlaygroundPanel.classList.add("hidden");
     elBtnRefresh.classList.add("hidden");
+    elBtnToggleCatalog.classList.add("hidden");
     elInlineBanner.classList.remove("hidden");
     elInlinePrompt.textContent = payload.prompt || "";
     const count = payload.results?.length ?? 0;
@@ -279,22 +638,45 @@ function applyPayload(payload: StructuredPayload | undefined): void {
   elBtnRefresh.classList.remove("hidden");
   elInlineBanner.classList.add("hidden");
 
-  if (Array.isArray(payload.models)) {
-    allModels = payload.models;
-    elModelCount.textContent = `${allModels.length} 個模型`;
-    if (selectedModels.length === 0) {
-      if (payload.default_model && allModels.includes(payload.default_model)) {
-        selectedModels = [payload.default_model];
-      } else if (allModels.length > 0) {
-        selectedModels = [allModels[0]];
-      }
-    }
-    renderSelectedBar();
-    renderModelList();
+  if (payload.default_protocol === "anthropic" || payload.default_protocol === "openai") {
+    defaultProtocol = payload.default_protocol;
   }
 
-  if (payload.default_protocol && ["auto", "openai", "anthropic"].includes(payload.default_protocol)) {
-    elProtocolSelect.value = payload.default_protocol;
+  if (payload.preferences) {
+    pinnedModels = Array.isArray(payload.preferences.pinned_models)
+      ? [...payload.preferences.pinned_models]
+      : [];
+    const savedSettings = payload.preferences.model_settings || {};
+    for (const [id, cfg] of Object.entries(savedSettings)) {
+      modelSettings[id] = {
+        protocol: cfg.protocol === "anthropic" || cfg.protocol === "openai" ? cfg.protocol : inferProtocol(id),
+        reasoning_effort: cfg.reasoning_effort || "medium",
+        max_tokens: cfg.max_tokens ?? null,
+      };
+    }
+    if (pinnedModels.length > 0 && allModels.length === 0) {
+      catalogExpanded = false;
+    }
+  }
+
+  if (Array.isArray(payload.models)) {
+    allModels = payload.models.map((item) =>
+      typeof item === "string" ? { id: item } : item
+    );
+    modelById = new Map(allModels.map((m) => [m.id, m]));
+    elModelCount.textContent = `${allModels.length} 個模型`;
+
+    if (selectedModels.length === 0) {
+      if (payload.default_model && modelById.has(payload.default_model)) {
+        selectedModels = [payload.default_model];
+      } else if (pinnedModels.length > 0 && modelById.has(pinnedModels[0])) {
+        selectedModels = [pinnedModels[0]];
+      } else if (allModels.length > 0) {
+        selectedModels = [allModels[0].id];
+      }
+    }
+    renderModelPicker();
+    renderSelectedRows();
   }
 
   if (payload.prompt) {
@@ -344,15 +726,23 @@ async function runQuery(): Promise<void> {
   elResults.innerHTML = `<div class="empty-state">正在等待 ${selectedModels.length} 個模型回覆...</div>`;
 
   try {
+    const targets = selectedModels.map((id) => {
+      const cfg = getSettingForModel(id);
+      return {
+        model: id,
+        protocol: cfg.protocol,
+        reasoning_effort: cfg.reasoning_effort,
+        max_tokens: cfg.max_tokens ?? null,
+      };
+    });
+
     const args: Record<string, unknown> = {
       prompt,
-      models: selectedModels,
-      protocol: elProtocolSelect.value,
+      targets,
       include_reasoning: elShowReasoning.checked,
     };
     const systemPrompt = elSystemInput.value.trim();
     if (systemPrompt) args.system_prompt = systemPrompt;
-    if (elReasoningSelect.value) args.reasoning_effort = elReasoningSelect.value;
 
     const res = await app.callServerTool({
       name: "app_run_models",
@@ -372,7 +762,7 @@ async function runQuery(): Promise<void> {
 
 elModelSearch.addEventListener("input", () => {
   searchQuery = elModelSearch.value;
-  renderModelList();
+  renderModelPicker();
 });
 
 elFilterPills.addEventListener("click", (event) => {
@@ -383,7 +773,12 @@ elFilterPills.addEventListener("click", (event) => {
   for (const btn of elFilterPills.querySelectorAll(".pill")) {
     btn.classList.toggle("active", btn === target);
   }
-  renderModelList();
+  renderModelPicker();
+});
+
+elBtnToggleCatalog.addEventListener("click", () => {
+  catalogExpanded = !catalogExpanded;
+  renderModelPicker();
 });
 
 elBtnRefresh.addEventListener("click", () => {
@@ -427,7 +822,6 @@ async function init(): Promise<void> {
   canAttachContext = Boolean(caps?.updateModelContext);
   canSendMessage = Boolean(caps?.message);
 
-  // If opened without initial models yet, fetch them eagerly.
   if (allModels.length === 0 && !elPlaygroundPanel.classList.contains("hidden")) {
     await refreshModels();
   }
