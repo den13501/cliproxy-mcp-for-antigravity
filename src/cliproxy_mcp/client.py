@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -144,6 +145,9 @@ class AgenticResponse:
     usage: dict[str, int] | None = None
     steps: int = 1
     tool_trace: list[str] = field(default_factory=list)
+    explore_effort: str | None = None
+    final_effort: str | None = None
+    stopped_by_time_budget: bool = False
 
 
 class CLIProxyClient:
@@ -396,6 +400,18 @@ class CLIProxyClient:
             usage=usage,
         )
 
+    @staticmethod
+    def _normalize_effort(value: str | None) -> str | None:
+        cleaned = (value or "").strip().lower()
+        return None if cleaned in {"", "off", "none"} else cleaned
+
+    @staticmethod
+    def _explore_cutoff_seconds(time_budget_seconds: float | None) -> float | None:
+        if time_budget_seconds is None or time_budget_seconds <= 0:
+            return None
+        reserve = min(55.0, time_budget_seconds * 0.45)
+        return max(10.0, time_budget_seconds - reserve)
+
     async def agentic_chat(
         self,
         prompt: str,
@@ -407,10 +423,18 @@ class CLIProxyClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        explore_reasoning_effort: str | None = None,
         protocol: str | None = None,
         max_steps: int = 8,
+        time_budget_seconds: float | None = None,
+        on_progress: Callable[[int, str, list[str]], None] | None = None,
     ) -> AgenticResponse:
-        """Run a multi-step tool-calling loop over OpenAI or Anthropic protocol."""
+        """Run a multi-step tool-calling loop over OpenAI or Anthropic protocol.
+
+        Supports split-effort execution (fast exploration with `explore_reasoning_effort`,
+        followed by a deep final synthesis turn at `reasoning_effort`) and a soft
+        `time_budget_seconds` that wraps up exploration early so the final answer still lands.
+        """
         target_model = (model or self.config.default_model).strip()
         if not target_model:
             raise CLIProxyError(
@@ -426,8 +450,11 @@ class CLIProxyClient:
                 f"Unsupported protocol {resolved_protocol!r}. Use 'auto', 'openai', or 'anthropic'."
             )
 
-        effort = (reasoning_effort or "").strip().lower()
-        normalized_effort: str | None = None if effort in {"", "off", "none"} else effort
+        final_effort = self._normalize_effort(reasoning_effort)
+        if explore_reasoning_effort is None:
+            explore_effort = final_effort
+        else:
+            explore_effort = self._normalize_effort(explore_reasoning_effort)
         step_limit = max(1, min(int(max_steps or 8), 20))
 
         if resolved_protocol == "anthropic":
@@ -439,8 +466,11 @@ class CLIProxyClient:
                 system_prompt=system_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                reasoning_effort=normalized_effort,
+                explore_effort=explore_effort,
+                final_effort=final_effort,
                 max_steps=step_limit,
+                time_budget_seconds=time_budget_seconds,
+                on_progress=on_progress,
             )
 
         return await self._agentic_openai(
@@ -451,8 +481,11 @@ class CLIProxyClient:
             system_prompt=system_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
-            reasoning_effort=normalized_effort,
+            explore_effort=explore_effort,
+            final_effort=final_effort,
             max_steps=step_limit,
+            time_budget_seconds=time_budget_seconds,
+            on_progress=on_progress,
         )
 
     async def _agentic_openai(
@@ -465,8 +498,11 @@ class CLIProxyClient:
         system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        reasoning_effort: str | None = None,
+        explore_effort: str | None = None,
+        final_effort: str | None = None,
         max_steps: int = 8,
+        time_budget_seconds: float | None = None,
+        on_progress: Callable[[int, str, list[str]], None] | None = None,
     ) -> AgenticResponse:
         openai_tools = [
             {
@@ -480,10 +516,28 @@ class CLIProxyClient:
             for spec in tools
         ]
 
+        split_effort = explore_effort != final_effort
+        explore_cutoff = self._explore_cutoff_seconds(time_budget_seconds)
+        started_at = time.monotonic()
+
         messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        if split_effort:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        prompt
+                        + "\n\n[Phase 1 - Evidence Gathering: Use your read-only tools efficiently "
+                        "to inspect any needed files, callers, and tests. Once you have gathered "
+                        "all necessary evidence, reply `READY_FOR_FINAL_REVIEW` without calling "
+                        "more tools so the deep final review phase can run.]"
+                    ),
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": prompt})
 
         total_in = 0
         total_out = 0
@@ -492,72 +546,100 @@ class CLIProxyClient:
         tool_trace: list[str] = []
         final_model = model
         steps_used = 0
+        stopped_by_budget = False
+
+        async def _post_turn(
+            client: httpx.AsyncClient,
+            *,
+            allow_tools: bool,
+            effort: str | None,
+        ) -> dict[str, Any]:
+            nonlocal final_model, total_in, total_out, has_usage
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+            }
+            if allow_tools:
+                payload["tools"] = openai_tools
+                payload["tool_choice"] = "auto"
+            if temperature is not None:
+                payload["temperature"] = temperature
+            if max_tokens is not None:
+                payload["max_tokens"] = max_tokens
+            if effort:
+                payload["reasoning_effort"] = effort
+
+            resp = await client.post(
+                "/chat/completions",
+                headers=self._openai_headers(),
+                json=payload,
+            )
+            self._raise_for_status(resp)
+            data = resp.json()
+            final_model = str(data.get("model") or final_model)
+
+            usage = self._normalize_usage(data.get("usage"))
+            if usage:
+                has_usage = True
+                total_in += usage.get("input_tokens", 0)
+                total_out += usage.get("output_tokens", 0)
+
+            choices = data.get("choices")
+            if not choices or not isinstance(choices, list):
+                raise CLIProxyError(f"Unexpected OpenAI response (no choices): {data!r}")
+
+            message = choices[0].get("message", {})
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            if reasoning:
+                reasoning_parts.append(
+                    reasoning if isinstance(reasoning, str) else self._extract_text(reasoning)
+                )
+            return message
+
+        def _build_response(content: str) -> AgenticResponse:
+            return AgenticResponse(
+                model=final_model,
+                protocol="openai",
+                content=content,
+                reasoning="\n\n".join(p for p in reasoning_parts if p).strip() or None,
+                usage=(
+                    {
+                        "input_tokens": total_in,
+                        "output_tokens": total_out,
+                        "total_tokens": total_in + total_out,
+                    }
+                    if has_usage
+                    else None
+                ),
+                steps=steps_used,
+                tool_trace=tool_trace,
+                explore_effort=explore_effort,
+                final_effort=final_effort,
+                stopped_by_time_budget=stopped_by_budget,
+            )
 
         async with self._build_client() as client:
-            for step in range(1, max_steps + 2):
+            need_final_synthesis = False
+            synthesis_instruction = (
+                "Now produce the thorough, deeply reasoned final code review based on ALL "
+                "files, diffs, and tool outputs gathered above. Follow all review rules strictly."
+            )
+
+            for step in range(1, max_steps + 1):
                 steps_used = step
-                allow_tools = step <= max_steps
+                if on_progress:
+                    on_progress(step, "exploring", list(tool_trace))
 
-                payload: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                }
-                if allow_tools:
-                    payload["tools"] = openai_tools
-                    payload["tool_choice"] = "auto"
-                if temperature is not None:
-                    payload["temperature"] = temperature
-                if max_tokens is not None:
-                    payload["max_tokens"] = max_tokens
-                if reasoning_effort:
-                    payload["reasoning_effort"] = reasoning_effort
-
-                resp = await client.post(
-                    "/chat/completions",
-                    headers=self._openai_headers(),
-                    json=payload,
-                )
-                self._raise_for_status(resp)
-                data = resp.json()
-                final_model = str(data.get("model") or final_model)
-
-                usage = self._normalize_usage(data.get("usage"))
-                if usage:
-                    has_usage = True
-                    total_in += usage.get("input_tokens", 0)
-                    total_out += usage.get("output_tokens", 0)
-
-                choices = data.get("choices")
-                if not choices or not isinstance(choices, list):
-                    raise CLIProxyError(f"Unexpected OpenAI response (no choices): {data!r}")
-
-                message = choices[0].get("message", {})
-                reasoning = message.get("reasoning_content") or message.get("reasoning")
-                if reasoning:
-                    reasoning_parts.append(
-                        reasoning if isinstance(reasoning, str) else self._extract_text(reasoning)
-                    )
-
+                message = await _post_turn(client, allow_tools=True, effort=explore_effort)
                 tool_calls = message.get("tool_calls") or []
-                if not tool_calls or not allow_tools:
+
+                if not tool_calls:
                     content = self._extract_text(message.get("content"))
-                    return AgenticResponse(
-                        model=final_model,
-                        protocol="openai",
-                        content=content,
-                        reasoning="\n\n".join(p for p in reasoning_parts if p).strip() or None,
-                        usage=(
-                            {
-                                "input_tokens": total_in,
-                                "output_tokens": total_out,
-                                "total_tokens": total_in + total_out,
-                            }
-                            if has_usage
-                            else None
-                        ),
-                        steps=steps_used,
-                        tool_trace=tool_trace,
-                    )
+                    if not split_effort:
+                        return _build_response(content)
+                    messages.append({"role": "assistant", "content": content or "READY_FOR_FINAL_REVIEW"})
+                    need_final_synthesis = True
+                    break
 
                 messages.append(
                     {
@@ -588,16 +670,33 @@ class CLIProxyClient:
                         }
                     )
 
-                if step == max_steps:
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "You have reached the tool inspection limit. "
-                                "Please produce your final code review now based on what you inspected."
-                            ),
-                        }
+                elapsed = time.monotonic() - started_at
+                if explore_cutoff is not None and elapsed >= explore_cutoff:
+                    stopped_by_budget = True
+                    synthesis_instruction = (
+                        "The exploration time budget has been reached. "
+                        "Produce your thorough final code review now based on all code and tool "
+                        "outputs already inspected."
                     )
+                    need_final_synthesis = True
+                    break
+
+                if step == max_steps:
+                    synthesis_instruction = (
+                        "You have reached the tool inspection limit. "
+                        "Produce your thorough final code review now based on all code and tool "
+                        "outputs already inspected."
+                    )
+                    need_final_synthesis = True
+                    break
+
+            if need_final_synthesis:
+                steps_used += 1
+                if on_progress:
+                    on_progress(steps_used, "synthesizing", list(tool_trace))
+                messages.append({"role": "user", "content": synthesis_instruction})
+                final_msg = await _post_turn(client, allow_tools=False, effort=final_effort)
+                return _build_response(self._extract_text(final_msg.get("content")))
 
         raise CLIProxyError("Agentic OpenAI loop exited unexpectedly without a final response.")
 
@@ -611,8 +710,11 @@ class CLIProxyClient:
         system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        reasoning_effort: str | None = None,
+        explore_effort: str | None = None,
+        final_effort: str | None = None,
         max_steps: int = 8,
+        time_budget_seconds: float | None = None,
+        on_progress: Callable[[int, str, list[str]], None] | None = None,
     ) -> AgenticResponse:
         anthropic_tools = [
             {
@@ -623,7 +725,21 @@ class CLIProxyClient:
             for spec in tools
         ]
 
-        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+        split_effort = explore_effort != final_effort
+        explore_cutoff = self._explore_cutoff_seconds(time_budget_seconds)
+        started_at = time.monotonic()
+
+        initial_prompt = prompt
+        if split_effort:
+            initial_prompt = (
+                prompt
+                + "\n\n[Phase 1 - Evidence Gathering: Use your read-only tools efficiently "
+                "to inspect any needed files, callers, and tests. Once you have gathered "
+                "all necessary evidence, reply `READY_FOR_FINAL_REVIEW` without calling "
+                "more tools so the deep final review phase can run.]"
+            )
+
+        messages: list[dict[str, Any]] = [{"role": "user", "content": initial_prompt}]
         total_in = 0
         total_out = 0
         has_usage = False
@@ -631,81 +747,113 @@ class CLIProxyClient:
         tool_trace: list[str] = []
         final_model = model
         steps_used = 0
+        stopped_by_budget = False
+
+        async def _post_turn(
+            client: httpx.AsyncClient,
+            *,
+            allow_tools: bool,
+            effort: str | None,
+        ) -> tuple[Any, list[str], list[dict[str, Any]]]:
+            nonlocal final_model, total_in, total_out, has_usage
+            resolved_max_tokens = max_tokens or 4096
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": resolved_max_tokens,
+            }
+            if allow_tools:
+                payload["tools"] = anthropic_tools
+            if system_prompt:
+                payload["system"] = system_prompt
+
+            if effort and effort in ANTHROPIC_THINKING_BUDGETS:
+                budget = ANTHROPIC_THINKING_BUDGETS[effort]
+                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                if payload["max_tokens"] <= budget:
+                    payload["max_tokens"] = budget + 4096
+            elif temperature is not None:
+                payload["temperature"] = temperature
+
+            resp = await client.post(
+                "/messages",
+                headers=self._anthropic_headers(),
+                json=payload,
+            )
+            self._raise_for_status(resp)
+            data = resp.json()
+            final_model = str(data.get("model") or final_model)
+
+            usage = self._normalize_usage(data.get("usage"))
+            if usage:
+                has_usage = True
+                total_in += usage.get("input_tokens", 0)
+                total_out += usage.get("output_tokens", 0)
+
+            blocks = data.get("content", [])
+            text_parts: list[str] = []
+            tool_uses: list[dict[str, Any]] = []
+            if isinstance(blocks, list):
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text" and isinstance(block.get("text"), str):
+                        text_parts.append(block["text"])
+                    elif btype == "thinking" and isinstance(block.get("thinking"), str):
+                        reasoning_parts.append(block["thinking"])
+                    elif btype == "tool_use":
+                        tool_uses.append(block)
+            elif isinstance(blocks, str):
+                text_parts.append(blocks)
+            return blocks, text_parts, tool_uses
+
+        def _build_response(text_parts: list[str]) -> AgenticResponse:
+            return AgenticResponse(
+                model=final_model,
+                protocol="anthropic",
+                content="\n".join(text_parts).strip(),
+                reasoning="\n\n".join(p for p in reasoning_parts if p).strip() or None,
+                usage=(
+                    {
+                        "input_tokens": total_in,
+                        "output_tokens": total_out,
+                        "total_tokens": total_in + total_out,
+                    }
+                    if has_usage
+                    else None
+                ),
+                steps=steps_used,
+                tool_trace=tool_trace,
+                explore_effort=explore_effort,
+                final_effort=final_effort,
+                stopped_by_time_budget=stopped_by_budget,
+            )
 
         async with self._build_client() as client:
-            for step in range(1, max_steps + 2):
+            need_final_synthesis = False
+            pending_user_blocks: list[dict[str, Any]] | None = None
+            synthesis_instruction = (
+                "Now produce the thorough, deeply reasoned final code review based on ALL "
+                "files, diffs, and tool outputs gathered above. Follow all review rules strictly."
+            )
+
+            for step in range(1, max_steps + 1):
                 steps_used = step
-                allow_tools = step <= max_steps
+                if on_progress:
+                    on_progress(step, "exploring", list(tool_trace))
 
-                resolved_max_tokens = max_tokens or 4096
-                payload: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "max_tokens": resolved_max_tokens,
-                }
-                if allow_tools:
-                    payload["tools"] = anthropic_tools
-                if system_prompt:
-                    payload["system"] = system_prompt
-
-                if reasoning_effort and reasoning_effort in ANTHROPIC_THINKING_BUDGETS:
-                    budget = ANTHROPIC_THINKING_BUDGETS[reasoning_effort]
-                    payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                    if payload["max_tokens"] <= budget:
-                        payload["max_tokens"] = budget + 4096
-                elif temperature is not None:
-                    payload["temperature"] = temperature
-
-                resp = await client.post(
-                    "/messages",
-                    headers=self._anthropic_headers(),
-                    json=payload,
+                blocks, text_parts, tool_uses = await _post_turn(
+                    client, allow_tools=True, effort=explore_effort
                 )
-                self._raise_for_status(resp)
-                data = resp.json()
-                final_model = str(data.get("model") or final_model)
 
-                usage = self._normalize_usage(data.get("usage"))
-                if usage:
-                    has_usage = True
-                    total_in += usage.get("input_tokens", 0)
-                    total_out += usage.get("output_tokens", 0)
-
-                blocks = data.get("content", [])
-                text_parts: list[str] = []
-                tool_uses: list[dict[str, Any]] = []
-                if isinstance(blocks, list):
-                    for block in blocks:
-                        if not isinstance(block, dict):
-                            continue
-                        btype = block.get("type")
-                        if btype == "text" and isinstance(block.get("text"), str):
-                            text_parts.append(block["text"])
-                        elif btype == "thinking" and isinstance(block.get("thinking"), str):
-                            reasoning_parts.append(block["thinking"])
-                        elif btype == "tool_use":
-                            tool_uses.append(block)
-                elif isinstance(blocks, str):
-                    text_parts.append(blocks)
-
-                if not tool_uses or not allow_tools:
-                    return AgenticResponse(
-                        model=final_model,
-                        protocol="anthropic",
-                        content="\n".join(text_parts).strip(),
-                        reasoning="\n\n".join(p for p in reasoning_parts if p).strip() or None,
-                        usage=(
-                            {
-                                "input_tokens": total_in,
-                                "output_tokens": total_out,
-                                "total_tokens": total_in + total_out,
-                            }
-                            if has_usage
-                            else None
-                        ),
-                        steps=steps_used,
-                        tool_trace=tool_trace,
-                    )
+                if not tool_uses:
+                    if not split_effort:
+                        return _build_response(text_parts)
+                    messages.append({"role": "assistant", "content": blocks or "READY_FOR_FINAL_REVIEW"})
+                    pending_user_blocks = [{"type": "text", "text": synthesis_instruction}]
+                    need_final_synthesis = True
+                    break
 
                 # Preserve full assistant content blocks (including thinking & tool_use)
                 messages.append({"role": "assistant", "content": blocks})
@@ -725,17 +873,55 @@ class CLIProxyClient:
                         }
                     )
 
+                elapsed = time.monotonic() - started_at
+                if explore_cutoff is not None and elapsed >= explore_cutoff:
+                    stopped_by_budget = True
+                    tool_result_blocks.append(
+                        {
+                            "type": "text",
+                            "text": (
+                                "The exploration time budget has been reached. "
+                                "Produce your thorough final code review now based on all code "
+                                "and tool outputs already inspected."
+                            ),
+                        }
+                    )
+                    pending_user_blocks = tool_result_blocks
+                    need_final_synthesis = True
+                    break
+
                 if step == max_steps:
                     tool_result_blocks.append(
                         {
                             "type": "text",
                             "text": (
                                 "You have reached the tool inspection limit. "
-                                "Please produce your final code review now based on what you inspected."
+                                "Produce your thorough final code review now based on all code "
+                                "and tool outputs already inspected."
                             ),
                         }
                     )
+                    pending_user_blocks = tool_result_blocks
+                    need_final_synthesis = True
+                    break
+
                 messages.append({"role": "user", "content": tool_result_blocks})
+
+            if need_final_synthesis:
+                steps_used += 1
+                if on_progress:
+                    on_progress(steps_used, "synthesizing", list(tool_trace))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": pending_user_blocks
+                        or [{"type": "text", "text": synthesis_instruction}],
+                    }
+                )
+                _, final_text_parts, _ = await _post_turn(
+                    client, allow_tools=False, effort=final_effort
+                )
+                return _build_response(final_text_parts)
 
         raise CLIProxyError("Agentic Anthropic loop exited unexpectedly without a final response.")
 

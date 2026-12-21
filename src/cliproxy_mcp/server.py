@@ -20,6 +20,7 @@ from cliproxy_mcp.client import (
     ModelInfo,
     ModelResponse,
 )
+from cliproxy_mcp.jobs import ReviewJob, ReviewJobManager
 from cliproxy_mcp.preferences import Preferences, PreferencesStore
 from cliproxy_mcp.workspace import READONLY_TOOL_SPECS, WorkspaceSandbox
 
@@ -44,8 +45,10 @@ APP_ONLY_META: dict[str, Any] = {
 }
 
 ReasoningEffort = Literal["off", "low", "medium", "high", "xhigh"]
+ExploreEffort = Literal["auto", "off", "low", "medium", "high", "xhigh"]
 
 mcp = MCPServer("cliproxy")
+_review_jobs = ReviewJobManager()
 
 
 def _get_client() -> CLIProxyClient:
@@ -266,6 +269,53 @@ Rules for a high-quality review:
 6. Respond in the same language as the user's focus/request (default Traditional Chinese if unspecified)."""
 
 
+def _resolve_explore_effort(final_effort: str | None, explore_effort: str) -> str | None:
+    cleaned = (explore_effort or "auto").strip().lower()
+    if cleaned == "auto":
+        if final_effort in {"high", "xhigh"}:
+            return "low"
+        return final_effort
+    return cleaned
+
+
+def _build_review_prompt(
+    sandbox: WorkspaceSandbox,
+    *,
+    focus: str | None = None,
+    file_paths: list[str] | None = None,
+    include_git_diff: bool = True,
+    staged_only: bool = False,
+    git_ref: str | None = None,
+) -> str:
+    prompt_sections: list[str] = [
+        f"Please review the codebase at `{sandbox.root.name}`.",
+    ]
+    if focus and focus.strip():
+        prompt_sections.append(f"## Review Focus\n{focus.strip()}")
+
+    if include_git_diff:
+        status = sandbox.git_status()
+        diff = sandbox.git_diff(staged=staged_only, ref=git_ref, paths=file_paths)
+        prompt_sections.append(f"## Git Status\n```\n{status}\n```")
+        prompt_sections.append(f"## Git Diff\n```diff\n{diff}\n```")
+
+    if file_paths:
+        prompt_sections.append("## Requested Files")
+        for rel in file_paths:
+            prompt_sections.append(f"### {rel}\n```\n{sandbox.read_file(rel)}\n```")
+
+    if not include_git_diff and not file_paths:
+        prompt_sections.append(
+            "## Top-level Files\n```\n" + sandbox.list_files(max_results=100) + "\n```"
+        )
+
+    prompt_sections.append(
+        "Use your read-only tools (`read_file`, `search_code`, `list_files`, `git_diff`) "
+        "to inspect any surrounding context, callers, or tests you need before writing the final review."
+    )
+    return "\n\n".join(prompt_sections)
+
+
 def _format_agentic_response(
     resp: AgenticResponse,
     *,
@@ -276,6 +326,14 @@ def _format_agentic_response(
         f"Protocol: {resp.protocol}",
         f"Steps: {resp.steps}",
     ]
+    exp = resp.explore_effort or "off"
+    fin = resp.final_effort or "off"
+    if exp != fin:
+        header_parts.append(f"Effort: {exp} -> {fin}")
+    elif fin != "off":
+        header_parts.append(f"Effort: {fin}")
+    if resp.stopped_by_time_budget:
+        header_parts.append("Wrapped early for time budget")
     if resp.usage:
         in_tok = resp.usage.get("input_tokens")
         out_tok = resp.usage.get("output_tokens")
@@ -371,16 +429,22 @@ async def review_code(
     include_git_diff: bool = True,
     staged_only: bool = False,
     git_ref: str | None = None,
-    max_steps: int = 8,
+    max_steps: int = 5,
     reasoning_effort: ReasoningEffort | None = None,
+    explore_reasoning_effort: ExploreEffort = "auto",
+    time_budget_seconds: float = 135.0,
     protocol: Literal["auto", "openai", "anthropic"] = "auto",
     include_reasoning: bool = False,
 ) -> str:
-    """Run an agentic read-only code review using a CLIProxy model.
+    """Run a synchronous agentic read-only code review using a CLIProxy model.
 
-    The MCP server reads git diff / specified files directly from `workspace_dir` and gives the
-    remote model sandboxed read-only tools (`list_files`, `read_file`, `search_code`, `git_diff`)
-    so it can verify callers, definitions, and tests on its own before producing findings.
+    Automatically uses split-effort when `reasoning_effort` is `high`/`xhigh` and
+    `explore_reasoning_effort="auto"`: fast `low`-effort tool exploration followed by a deep
+    `high`/`xhigh` final synthesis turn, plus a soft `time_budget_seconds` (default 135s) so it
+    finishes cleanly within Antigravity's 3-minute MCP tool timeout.
+
+    For huge repositories or full-`high`/`xhigh` reviews that need >3 minutes or >5 steps, use
+    `start_review_code` + `get_review_result` instead.
 
     Args:
         workspace_dir: Absolute path to the repository/workspace root to review.
@@ -390,8 +454,10 @@ async def review_code(
         include_git_diff: Whether to automatically include `git status` and `git diff` (default: true).
         staged_only: When `include_git_diff` is true, inspect only staged changes (`git diff --cached`).
         git_ref: Optional git ref/range for diff (e.g. "HEAD~1", "main...HEAD").
-        max_steps: Maximum tool-calling rounds the remote reviewer may take (default: 8, max: 20).
-        reasoning_effort: Optional reasoning effort override ("off", "low", "medium", "high", "xhigh").
+        max_steps: Maximum tool-calling exploration rounds (default: 5, max: 20).
+        reasoning_effort: Final review reasoning effort ("off", "low", "medium", "high", "xhigh"). Uses saved preference if omitted.
+        explore_reasoning_effort: Reasoning effort during file-lookup turns ("auto" uses "low" when final effort is high/xhigh).
+        time_budget_seconds: Soft total time budget in seconds before wrapping up exploration (default: 135s).
         protocol: API protocol override ("auto" uses saved/inferred model preference).
         include_reasoning: Whether to include reasoning/thinking output in the final report.
     """
@@ -406,47 +472,181 @@ async def review_code(
         reasoning_effort=reasoning_effort,
         max_tokens=None,
     )
-
-    prompt_sections: list[str] = [
-        f"Please review the codebase at `{sandbox.root.name}`.",
-    ]
-    if focus and focus.strip():
-        prompt_sections.append(f"## Review Focus\n{focus.strip()}")
-
-    if include_git_diff:
-        status = sandbox.git_status()
-        diff = sandbox.git_diff(staged=staged_only, ref=git_ref, paths=file_paths)
-        prompt_sections.append(f"## Git Status\n```\n{status}\n```")
-        prompt_sections.append(f"## Git Diff\n```diff\n{diff}\n```")
-
-    if file_paths:
-        prompt_sections.append("## Requested Files")
-        for rel in file_paths:
-            prompt_sections.append(f"### {rel}\n```\n{sandbox.read_file(rel)}\n```")
-
-    if not include_git_diff and not file_paths:
-        prompt_sections.append(
-            "## Top-level Files\n```\n" + sandbox.list_files(max_results=100) + "\n```"
-        )
-
-    prompt_sections.append(
-        "Use your read-only tools (`read_file`, `search_code`, `list_files`, `git_diff`) "
-        "to inspect any surrounding context, callers, or tests you need before writing the final review."
+    resolved_explore = _resolve_explore_effort(resolved_effort, explore_reasoning_effort)
+    review_prompt = _build_review_prompt(
+        sandbox,
+        focus=focus,
+        file_paths=file_paths,
+        include_git_diff=include_git_diff,
+        staged_only=staged_only,
+        git_ref=git_ref,
     )
 
     client = CLIProxyClient(config)
     resp = await client.agentic_chat(
-        "\n\n".join(prompt_sections),
+        review_prompt,
         tools=READONLY_TOOL_SPECS,
         tool_executor=sandbox.execute_tool,
         model=target_model,
         system_prompt=REVIEW_SYSTEM_PROMPT,
         max_tokens=resolved_max_tokens,
         reasoning_effort=resolved_effort,
+        explore_reasoning_effort=resolved_explore,
         protocol=resolved_protocol,
         max_steps=max_steps,
+        time_budget_seconds=time_budget_seconds,
     )
     return _format_agentic_response(resp, include_reasoning=include_reasoning)
+
+
+@mcp.tool()
+async def start_review_code(
+    workspace_dir: str,
+    focus: str | None = None,
+    model: str | None = None,
+    file_paths: list[str] | None = None,
+    include_git_diff: bool = True,
+    staged_only: bool = False,
+    git_ref: str | None = None,
+    max_steps: int = 8,
+    reasoning_effort: ReasoningEffort | None = None,
+    explore_reasoning_effort: ExploreEffort = "auto",
+    time_budget_seconds: float = 600.0,
+    protocol: Literal["auto", "openai", "anthropic"] = "auto",
+    include_reasoning: bool = False,
+) -> str:
+    """Start a long-running background agentic code review that bypasses the 3-minute MCP timeout.
+
+    Returns a `job_id` immediately. Call `get_review_result(job_id, wait_seconds=90)` to wait for
+    progress or retrieve the final report. Ideal for large codebases (e.g. C++ cores) with
+    `reasoning_effort="high"` / `"xhigh"` and `max_steps=8+`.
+
+    Args:
+        workspace_dir: Absolute path to the repository/workspace root to review.
+        focus: Optional review instructions or areas of concern.
+        model: Target model ID (e.g. "gpt-6.3-astra", "claude-opus-5-5"). Uses CLIPROXY_DEFAULT_MODEL if omitted.
+        file_paths: Optional relative file paths to pre-load into the initial review context.
+        include_git_diff: Whether to automatically include `git status` and `git diff` (default: true).
+        staged_only: When `include_git_diff` is true, inspect only staged changes (`git diff --cached`).
+        git_ref: Optional git ref/range for diff (e.g. "HEAD~1", "main...HEAD").
+        max_steps: Maximum tool-calling exploration rounds (default: 8, max: 20).
+        reasoning_effort: Final review reasoning effort ("off", "low", "medium", "high", "xhigh"). Uses saved preference if omitted.
+        explore_reasoning_effort: Effort during lookup turns ("auto" uses "low" when final is high/xhigh; set "high" for full-high every turn).
+        time_budget_seconds: Soft time budget in seconds for the background job (default: 600s).
+        protocol: API protocol override ("auto" uses saved/inferred model preference).
+        include_reasoning: Whether to include reasoning/thinking output in the final report.
+    """
+    sandbox = WorkspaceSandbox(workspace_dir)
+    config = CLIProxyConfig.from_env()
+    prefs = _get_prefs_store().load()
+    target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
+        model,
+        config,
+        prefs,
+        protocol=protocol,
+        reasoning_effort=reasoning_effort,
+        max_tokens=None,
+    )
+    resolved_explore = _resolve_explore_effort(resolved_effort, explore_reasoning_effort)
+    review_prompt = _build_review_prompt(
+        sandbox,
+        focus=focus,
+        file_paths=file_paths,
+        include_git_diff=include_git_diff,
+        staged_only=staged_only,
+        git_ref=git_ref,
+    )
+
+    async def _runner(job: ReviewJob) -> str:
+        client = CLIProxyClient(config)
+        resp = await client.agentic_chat(
+            review_prompt,
+            tools=READONLY_TOOL_SPECS,
+            tool_executor=sandbox.execute_tool,
+            model=target_model,
+            system_prompt=REVIEW_SYSTEM_PROMPT,
+            max_tokens=resolved_max_tokens,
+            reasoning_effort=resolved_effort,
+            explore_reasoning_effort=resolved_explore,
+            protocol=resolved_protocol,
+            max_steps=max_steps,
+            time_budget_seconds=time_budget_seconds,
+            on_progress=job.update_progress,
+        )
+        return _format_agentic_response(resp, include_reasoning=include_reasoning)
+
+    job = _review_jobs.start(
+        _runner,
+        model=target_model,
+        protocol=resolved_protocol,
+        workspace_dir=str(sandbox.root),
+        explore_effort=resolved_explore or "off",
+        final_effort=resolved_effort or "off",
+        max_steps=max_steps,
+    )
+    effort_desc = (
+        f"{job.explore_effort} -> {job.final_effort}"
+        if job.explore_effort != job.final_effort
+        else job.final_effort
+    )
+    return (
+        f"Started background code review job `{job.job_id}`.\n"
+        f"- Model: `{job.model}` ({job.protocol})\n"
+        f"- Effort: `{effort_desc}` | Max Steps: {job.max_steps} | Budget: {int(time_budget_seconds)}s\n"
+        f"- Workspace: `{job.workspace_dir}`\n\n"
+        f"Call `get_review_result(job_id=\"{job.job_id}\", wait_seconds=90)` to wait for completion or check progress."
+    )
+
+
+@mcp.tool()
+async def get_review_result(
+    job_id: str,
+    wait_seconds: int = 90,
+    cancel: bool = False,
+) -> str:
+    """Wait for or fetch the result of a background review started with `start_review_code`.
+
+    Waits up to `wait_seconds` (capped at 120s so it never hits the 3-minute MCP timeout).
+    If the job is still running, returns live progress so you can call this tool again.
+
+    Args:
+        job_id: The job ID returned by `start_review_code`.
+        wait_seconds: Seconds to wait for completion before returning current status (0-120, default: 90).
+        cancel: If true, cancel the running background job instead of waiting.
+    """
+    if cancel:
+        job = _review_jobs.cancel(job_id)
+        if job is None:
+            raise CLIProxyError(f"Review job not found: {job_id!r}")
+        return f"Review job `{job.job_id}` cancelled after {job.elapsed_seconds:.1f}s."
+
+    job = await _review_jobs.wait(job_id, wait_seconds=wait_seconds)
+    if job is None:
+        raise CLIProxyError(f"Review job not found: {job_id!r}")
+
+    if job.status == "completed":
+        return job.result_text or "(empty review)"
+
+    if job.status == "failed":
+        return (
+            f"Review job `{job.job_id}` FAILED after {job.elapsed_seconds:.1f}s.\n"
+            f"Error: {job.error or 'unknown error'}"
+        )
+
+    if job.status == "cancelled":
+        return f"Review job `{job.job_id}` was cancelled after {job.elapsed_seconds:.1f}s."
+
+    trace_preview = (
+        "\n".join(f"- `{item}`" for item in job.tool_trace[-10:])
+        if job.tool_trace
+        else "- (no tool calls yet)"
+    )
+    return (
+        f"Review job `{job.job_id}` is still RUNNING ({job.elapsed_seconds:.1f}s elapsed).\n"
+        f"- Model: `{job.model}` ({job.protocol}) | Phase: `{job.phase}` | Step: {job.current_step}/{job.max_steps}\n"
+        f"- Tools inspected so far ({len(job.tool_trace)}):\n{trace_preview}\n\n"
+        f"Call `get_review_result(job_id=\"{job.job_id}\", wait_seconds=90)` again to continue waiting."
+    )
 
 
 @mcp.tool()

@@ -6,7 +6,10 @@
 
 - `list_models(filter?)`：列出 CLIProxy 上可用的模型清單，支援關鍵字篩選（例如 `"astra"`、`"claude"`）。
 - `ask_model(prompt, model?, ..., workspace_dir?, file_paths?)`：向指定模型發送單輪提問；可選擇直接傳入 `workspace_dir` + `file_paths` 由 MCP Server 本機讀檔，省下主代理搬運程式碼的 Token。
-- `review_code(workspace_dir, focus?, model?, file_paths?, include_git_diff?, staged_only?, git_ref?, max_steps?, ...)`：**唯讀 Agentic 程式碼審查**。自動讀取 `git status`、`git diff` 與指定檔案，並提供鎖定在專案目錄內的唯讀工具（`list_files`、`read_file`、`search_code`、`git_diff`），讓遠端模型（同時支援 OpenAI 與 Anthropic Tool Calling）主動查證呼叫處、定義與測試後，再產出附帶確切 `path:line` 與嚴重等級的審查報告。
+- `review_code(workspace_dir, focus?, model?, file_paths?, include_git_diff?, staged_only?, git_ref?, max_steps?, reasoning_effort?, explore_reasoning_effort?, time_budget_seconds?, ...)`：**同步唯讀 Agentic 程式碼審查**。
+  - 自動讀取 `git status`、`git diff` 與指定檔案，提供唯讀沙盒工具（`list_files`、`read_file`、`search_code`、`git_diff`）讓遠端模型主動查證。
+  - **內建混合思考（Split-Effort）與軟時間預算（預設 135s）**：當 `reasoning_effort` 為 `high` / `xhigh` 且 `explore_reasoning_effort="auto"` 時，查檔階段自動以 `low` 快速蒐證，最後一輪切回 `high` / `xhigh` 深度審查，穩定在 Antigravity 3 分鐘 MCP 逾時上限內產出高品質報告。
+- `start_review_code(...)` + `get_review_result(job_id, wait_seconds=90, cancel=False)`：**背景長時深度審查模式（徹底突破 3 分鐘逾時上限）**。適合超大型專案（如大型 C++ 庫）或全程 `high` / `xhigh` 搭配 8 輪以上深度巡檢，背景執行並分段回報進度與最終報告。
 - `chat_with_model(messages, ...)`：向指定模型發送多輪對話。
 - `compare_models(prompt, models, ...)`：平行同時詢問多個模型，並在對話中渲染互動式並排對照卡片。
 - `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，出現在 Antigravity 的**右側面板 `+` 選單**中：

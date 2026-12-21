@@ -189,9 +189,204 @@ async def test_agentic_anthropic_tool_loop_preserves_thinking(tmp_path: Path) ->
     assert resp.usage == {"input_tokens": 200, "output_tokens": 65, "total_tokens": 265}
 
 
+async def test_split_effort_openai_low_explore_high_final(tmp_path: Path) -> None:
+    (tmp_path / "core.cpp").write_text("int* ptr = nullptr; *ptr = 1;\n", encoding="utf-8")
+    sandbox = WorkspaceSandbox(tmp_path)
+    seen_turns: list[tuple[str | None, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_turns.append((body.get("reasoning_effort"), "tools" in body))
+        turn = len(seen_turns)
+
+        if turn == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gpt-6.3-astra",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": "core.cpp"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                },
+            )
+        if turn == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gpt-6.3-astra",
+                    "choices": [{"message": {"role": "assistant", "content": "READY_FOR_FINAL_REVIEW"}}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-6.3-astra",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Critical: null pointer dereference at `core.cpp:1`.",
+                        }
+                    }
+                ],
+            },
+        )
+
+    client = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k"),
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp = await client.agentic_chat(
+        "Review core.cpp",
+        tools=READONLY_TOOL_SPECS,
+        tool_executor=sandbox.execute_tool,
+        model="gpt-6.3-astra",
+        protocol="openai",
+        reasoning_effort="high",
+        explore_reasoning_effort="low",
+        max_steps=4,
+    )
+    assert seen_turns == [("low", True), ("low", True), ("high", False)]
+    assert resp.explore_effort == "low"
+    assert resp.final_effort == "high"
+    assert "null pointer" in resp.content
+
+
+async def test_split_effort_anthropic_low_explore_high_final(tmp_path: Path) -> None:
+    (tmp_path / "lock.cpp").write_text("std::mutex m;\n", encoding="utf-8")
+    sandbox = WorkspaceSandbox(tmp_path)
+    seen_turns: list[tuple[int, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        budget = body["thinking"]["budget_tokens"]
+        seen_turns.append((budget, "tools" in body))
+        turn = len(seen_turns)
+
+        if turn == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "claude-opus-5-5",
+                    "content": [
+                        {"type": "thinking", "thinking": "Quickly read lock.cpp."},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "read_file",
+                            "input": {"path": "lock.cpp"},
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "claude-opus-5-5",
+                "content": [
+                    {"type": "thinking", "thinking": "Deep review."},
+                    {"type": "text", "text": "Verified `lock.cpp`."},
+                ],
+            },
+        )
+
+    client = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k"),
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp = await client.agentic_chat(
+        "Review lock.cpp",
+        tools=READONLY_TOOL_SPECS,
+        tool_executor=sandbox.execute_tool,
+        model="claude-opus-5-5",
+        protocol="anthropic",
+        reasoning_effort="high",
+        explore_reasoning_effort="low",
+        max_steps=1,
+    )
+    assert seen_turns == [(2048, True), (12000, False)]
+    assert resp.explore_effort == "low"
+    assert resp.final_effort == "high"
+    assert "Verified `lock.cpp`" in resp.content
+
+
+async def test_background_review_job_manager_wait_and_cancel() -> None:
+    import asyncio
+
+    from cliproxy_mcp.jobs import ReviewJob, ReviewJobManager
+
+    mgr = ReviewJobManager()
+    gate = asyncio.Event()
+
+    async def slow_runner(job: ReviewJob) -> str:
+        job.update_progress(1, "exploring", ["read_file(main.cpp)"])
+        await gate.wait()
+        job.update_progress(2, "synthesizing", ["read_file(main.cpp)"])
+        return "Final deep review!"
+
+    job = mgr.start(
+        slow_runner,
+        model="gpt-6.3-astra",
+        protocol="openai",
+        workspace_dir="/repo",
+        explore_effort="low",
+        final_effort="high",
+        max_steps=5,
+    )
+    mid = await mgr.wait(job.job_id, wait_seconds=0.05)
+    assert mid is not None
+    assert mid.status == "running"
+    assert mid.tool_trace == ["read_file(main.cpp)"]
+
+    gate.set()
+    done = await mgr.wait(job.job_id, wait_seconds=2.0)
+    assert done is not None
+    assert done.status == "completed"
+    assert done.result_text == "Final deep review!"
+
+    # Test cancel on another slow job
+    never = asyncio.Event()
+
+    async def stuck_runner(_job: ReviewJob) -> str:
+        await never.wait()
+        return "never"
+
+    job2 = mgr.start(
+        stuck_runner,
+        model="gpt-6.3-astra",
+        protocol="openai",
+        workspace_dir="/repo",
+        explore_effort="high",
+        final_effort="high",
+        max_steps=8,
+    )
+    cancelled = mgr.cancel(job2.job_id)
+    assert cancelled is not None
+    assert cancelled.status == "cancelled"
+
+
 async def test_review_code_tool_registered() -> None:
     from cliproxy_mcp.server import mcp
 
     tools = {t.name: t for t in await mcp.list_tools()}
-    assert "review_code" in tools
+    assert {"review_code", "start_review_code", "get_review_result"} <= set(tools)
     assert "workspace_dir" in tools["review_code"].input_schema["required"]
+    assert "workspace_dir" in tools["start_review_code"].input_schema["required"]
+    assert "job_id" in tools["get_review_result"].input_schema["required"]
