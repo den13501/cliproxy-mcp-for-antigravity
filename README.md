@@ -1,0 +1,79 @@
+# cliproxy-mcp-for-antigravity
+
+一個輕量的 **MCP (Model Context Protocol) Server**，讓你可以在 **Google Antigravity**（或其他支援 MCP 的客戶端）中靈活調用自己架設的 **CLIProxy** 上的各種模型（支援 OpenAI `/v1/chat/completions` 與 Anthropic `/v1/messages` 格式）。
+
+## 提供的工具（Tools）
+
+- `list_models(filter?)`：列出 CLIProxy 上可用的模型清單，支援關鍵字篩選（例如 `"astra"`、`"claude"`）。
+- `ask_model(prompt, model?, system_prompt?, temperature?, max_tokens?, reasoning_effort?, protocol?, include_reasoning?)`：向指定模型發送單輪提問。
+- `chat_with_model(messages, ...)`：向指定模型發送多輪對話。
+- `compare_models(prompt, models, ...)`：平行同時詢問多個模型，快速取得第二意見並比較回覆與耗時。
+
+## 環境變數
+
+| 變數名稱 | 必填 | 預設值 | 說明 |
+| :--- | :---: | :--- | :--- |
+| `CLIPROXY_BASE_URL` | ✅ | - | CLIProxy 位址（結尾有沒有 `/v1` 都會自動正規化，例如 `http://localhost:8317/v1`） |
+| `CLIPROXY_API_KEY` | ❌ | `""` | API Key / Bearer Token（若本機免驗證可留空） |
+| `CLIPROXY_DEFAULT_MODEL` | ❌ | `""` | 未指定 `model` 時的預設模型（例如 `gpt-6.3-astra`） |
+| `CLIPROXY_PROTOCOL` | ❌ | `openai` | 預設協定：`openai` 或 `anthropic`（單次呼叫時仍可用 `protocol` 參數覆蓋） |
+| `CLIPROXY_TIMEOUT` | ❌ | `180` | 請求逾時秒數（推理模型建議設 180 秒以上） |
+
+## 在 Antigravity 中設定
+
+編輯 Antigravity 全域設定檔 `~/.gemini/config/mcp_config.json`（Windows 為 `C:\Users\<你的使用者名稱>\.gemini\config\mcp_config.json`）。
+
+### 方式 A：使用本機 Repo（開發／本機使用）
+
+```json
+{
+  "mcpServers": {
+    "cliproxy": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "D:/github_project/cliproxy-mcp-for-antigravity",
+        "cliproxy-mcp-for-antigravity"
+      ],
+      "env": {
+        "CLIPROXY_BASE_URL": "http://localhost:8317/v1",
+        "CLIPROXY_API_KEY": "your-api-key",
+        "CLIPROXY_DEFAULT_MODEL": "gpt-6.3-astra"
+      }
+    }
+  }
+}
+```
+
+### 方式 B：推送到 GitHub 後，在任何其他電腦免 clone 直接使用（推薦）
+
+將本專案推到你的 GitHub Repo 後，其他電腦只要有安裝 `uv`，直接在 `mcp_config.json` 填入：
+
+```json
+{
+  "mcpServers": {
+    "cliproxy": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/<your-username>/cliproxy-mcp-for-antigravity",
+        "cliproxy-mcp-for-antigravity"
+      ],
+      "env": {
+        "CLIPROXY_BASE_URL": "https://your-cliproxy.example.com/v1",
+        "CLIPROXY_API_KEY": "your-api-key",
+        "CLIPROXY_DEFAULT_MODEL": "gpt-6.3-astra"
+      }
+    }
+  }
+}
+```
+
+> 儲存 `mcp_config.json` 後，在 Antigravity 中重新載入或前往 **Additional Options (`...`) > MCP Servers** 即可確認 `cliproxy` 是否已連線。
+
+## 開發與測試
+
+```bash
+uv run --extra dev pytest
+```
