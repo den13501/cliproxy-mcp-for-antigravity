@@ -5,7 +5,8 @@
 ## 提供的工具（Tools）與互動介面（MCP App）
 
 - `list_models(filter?)`：列出 CLIProxy 上可用的模型清單，支援關鍵字篩選（例如 `"astra"`、`"claude"`）。
-- `ask_model(prompt, model?, system_prompt?, temperature?, max_tokens?, reasoning_effort?, protocol?, include_reasoning?)`：向指定模型發送單輪提問。
+- `ask_model(prompt, model?, ..., workspace_dir?, file_paths?)`：向指定模型發送單輪提問；可選擇直接傳入 `workspace_dir` + `file_paths` 由 MCP Server 本機讀檔，省下主代理搬運程式碼的 Token。
+- `review_code(workspace_dir, focus?, model?, file_paths?, include_git_diff?, staged_only?, git_ref?, max_steps?, ...)`：**唯讀 Agentic 程式碼審查**。自動讀取 `git status`、`git diff` 與指定檔案，並提供鎖定在專案目錄內的唯讀工具（`list_files`、`read_file`、`search_code`、`git_diff`），讓遠端模型（同時支援 OpenAI 與 Anthropic Tool Calling）主動查證呼叫處、定義與測試後，再產出附帶確切 `path:line` 與嚴重等級的審查報告。
 - `chat_with_model(messages, ...)`：向指定模型發送多輪對話。
 - `compare_models(prompt, models, ...)`：平行同時詢問多個模型，並在對話中渲染互動式並排對照卡片。
 - `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，出現在 Antigravity 的**右側面板 `+` 選單**中：

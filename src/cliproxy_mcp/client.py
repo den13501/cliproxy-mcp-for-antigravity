@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -129,6 +131,19 @@ class ModelResponse:
     content: str
     reasoning: str | None = None
     usage: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class AgenticResponse:
+    """Normalized response from a multi-step tool-calling loop."""
+
+    model: str
+    protocol: str
+    content: str
+    reasoning: str | None = None
+    usage: dict[str, int] | None = None
+    steps: int = 1
+    tool_trace: list[str] = field(default_factory=list)
 
 
 class CLIProxyClient:
@@ -380,6 +395,366 @@ class CLIProxyClient:
             reasoning="\n".join(thinking_parts).strip() or None,
             usage=usage,
         )
+
+    async def agentic_chat(
+        self,
+        prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        tool_executor: Callable[[str, dict[str, Any]], str],
+        model: str | None = None,
+        system_prompt: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        protocol: str | None = None,
+        max_steps: int = 8,
+    ) -> AgenticResponse:
+        """Run a multi-step tool-calling loop over OpenAI or Anthropic protocol."""
+        target_model = (model or self.config.default_model).strip()
+        if not target_model:
+            raise CLIProxyError(
+                "No model specified and CLIPROXY_DEFAULT_MODEL is not set. "
+                "Call list_models first or pass a model ID."
+            )
+
+        resolved_protocol = (protocol or "auto").strip().lower()
+        if resolved_protocol == "auto":
+            resolved_protocol = self.config.default_protocol
+        if resolved_protocol not in {"openai", "anthropic"}:
+            raise CLIProxyError(
+                f"Unsupported protocol {resolved_protocol!r}. Use 'auto', 'openai', or 'anthropic'."
+            )
+
+        effort = (reasoning_effort or "").strip().lower()
+        normalized_effort: str | None = None if effort in {"", "off", "none"} else effort
+        step_limit = max(1, min(int(max_steps or 8), 20))
+
+        if resolved_protocol == "anthropic":
+            return await self._agentic_anthropic(
+                target_model,
+                prompt,
+                tools=tools,
+                tool_executor=tool_executor,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                reasoning_effort=normalized_effort,
+                max_steps=step_limit,
+            )
+
+        return await self._agentic_openai(
+            target_model,
+            prompt,
+            tools=tools,
+            tool_executor=tool_executor,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=normalized_effort,
+            max_steps=step_limit,
+        )
+
+    async def _agentic_openai(
+        self,
+        model: str,
+        prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        tool_executor: Callable[[str, dict[str, Any]], str],
+        system_prompt: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        max_steps: int = 8,
+    ) -> AgenticResponse:
+        openai_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": spec["name"],
+                    "description": spec["description"],
+                    "parameters": spec["parameters"],
+                },
+            }
+            for spec in tools
+        ]
+
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+
+        total_in = 0
+        total_out = 0
+        has_usage = False
+        reasoning_parts: list[str] = []
+        tool_trace: list[str] = []
+        final_model = model
+        steps_used = 0
+
+        async with self._build_client() as client:
+            for step in range(1, max_steps + 2):
+                steps_used = step
+                allow_tools = step <= max_steps
+
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                }
+                if allow_tools:
+                    payload["tools"] = openai_tools
+                    payload["tool_choice"] = "auto"
+                if temperature is not None:
+                    payload["temperature"] = temperature
+                if max_tokens is not None:
+                    payload["max_tokens"] = max_tokens
+                if reasoning_effort:
+                    payload["reasoning_effort"] = reasoning_effort
+
+                resp = await client.post(
+                    "/chat/completions",
+                    headers=self._openai_headers(),
+                    json=payload,
+                )
+                self._raise_for_status(resp)
+                data = resp.json()
+                final_model = str(data.get("model") or final_model)
+
+                usage = self._normalize_usage(data.get("usage"))
+                if usage:
+                    has_usage = True
+                    total_in += usage.get("input_tokens", 0)
+                    total_out += usage.get("output_tokens", 0)
+
+                choices = data.get("choices")
+                if not choices or not isinstance(choices, list):
+                    raise CLIProxyError(f"Unexpected OpenAI response (no choices): {data!r}")
+
+                message = choices[0].get("message", {})
+                reasoning = message.get("reasoning_content") or message.get("reasoning")
+                if reasoning:
+                    reasoning_parts.append(
+                        reasoning if isinstance(reasoning, str) else self._extract_text(reasoning)
+                    )
+
+                tool_calls = message.get("tool_calls") or []
+                if not tool_calls or not allow_tools:
+                    content = self._extract_text(message.get("content"))
+                    return AgenticResponse(
+                        model=final_model,
+                        protocol="openai",
+                        content=content,
+                        reasoning="\n\n".join(p for p in reasoning_parts if p).strip() or None,
+                        usage=(
+                            {
+                                "input_tokens": total_in,
+                                "output_tokens": total_out,
+                                "total_tokens": total_in + total_out,
+                            }
+                            if has_usage
+                            else None
+                        ),
+                        steps=steps_used,
+                        tool_trace=tool_trace,
+                    )
+
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": message.get("content") or "",
+                        "tool_calls": tool_calls,
+                    }
+                )
+
+                for call in tool_calls:
+                    fn = call.get("function", {}) if isinstance(call, dict) else {}
+                    name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except (json.JSONDecodeError, TypeError):
+                        parsed_args = {}
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {}
+
+                    tool_trace.append(self._summarize_tool_call(name, parsed_args))
+                    result_text = tool_executor(name, parsed_args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(call.get("id") or ""),
+                            "content": result_text,
+                        }
+                    )
+
+                if step == max_steps:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "You have reached the tool inspection limit. "
+                                "Please produce your final code review now based on what you inspected."
+                            ),
+                        }
+                    )
+
+        raise CLIProxyError("Agentic OpenAI loop exited unexpectedly without a final response.")
+
+    async def _agentic_anthropic(
+        self,
+        model: str,
+        prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        tool_executor: Callable[[str, dict[str, Any]], str],
+        system_prompt: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        max_steps: int = 8,
+    ) -> AgenticResponse:
+        anthropic_tools = [
+            {
+                "name": spec["name"],
+                "description": spec["description"],
+                "input_schema": spec["parameters"],
+            }
+            for spec in tools
+        ]
+
+        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+        total_in = 0
+        total_out = 0
+        has_usage = False
+        reasoning_parts: list[str] = []
+        tool_trace: list[str] = []
+        final_model = model
+        steps_used = 0
+
+        async with self._build_client() as client:
+            for step in range(1, max_steps + 2):
+                steps_used = step
+                allow_tools = step <= max_steps
+
+                resolved_max_tokens = max_tokens or 4096
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": resolved_max_tokens,
+                }
+                if allow_tools:
+                    payload["tools"] = anthropic_tools
+                if system_prompt:
+                    payload["system"] = system_prompt
+
+                if reasoning_effort and reasoning_effort in ANTHROPIC_THINKING_BUDGETS:
+                    budget = ANTHROPIC_THINKING_BUDGETS[reasoning_effort]
+                    payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                    if payload["max_tokens"] <= budget:
+                        payload["max_tokens"] = budget + 4096
+                elif temperature is not None:
+                    payload["temperature"] = temperature
+
+                resp = await client.post(
+                    "/messages",
+                    headers=self._anthropic_headers(),
+                    json=payload,
+                )
+                self._raise_for_status(resp)
+                data = resp.json()
+                final_model = str(data.get("model") or final_model)
+
+                usage = self._normalize_usage(data.get("usage"))
+                if usage:
+                    has_usage = True
+                    total_in += usage.get("input_tokens", 0)
+                    total_out += usage.get("output_tokens", 0)
+
+                blocks = data.get("content", [])
+                text_parts: list[str] = []
+                tool_uses: list[dict[str, Any]] = []
+                if isinstance(blocks, list):
+                    for block in blocks:
+                        if not isinstance(block, dict):
+                            continue
+                        btype = block.get("type")
+                        if btype == "text" and isinstance(block.get("text"), str):
+                            text_parts.append(block["text"])
+                        elif btype == "thinking" and isinstance(block.get("thinking"), str):
+                            reasoning_parts.append(block["thinking"])
+                        elif btype == "tool_use":
+                            tool_uses.append(block)
+                elif isinstance(blocks, str):
+                    text_parts.append(blocks)
+
+                if not tool_uses or not allow_tools:
+                    return AgenticResponse(
+                        model=final_model,
+                        protocol="anthropic",
+                        content="\n".join(text_parts).strip(),
+                        reasoning="\n\n".join(p for p in reasoning_parts if p).strip() or None,
+                        usage=(
+                            {
+                                "input_tokens": total_in,
+                                "output_tokens": total_out,
+                                "total_tokens": total_in + total_out,
+                            }
+                            if has_usage
+                            else None
+                        ),
+                        steps=steps_used,
+                        tool_trace=tool_trace,
+                    )
+
+                # Preserve full assistant content blocks (including thinking & tool_use)
+                messages.append({"role": "assistant", "content": blocks})
+
+                tool_result_blocks: list[dict[str, Any]] = []
+                for tu in tool_uses:
+                    name = str(tu.get("name") or "")
+                    raw_input = tu.get("input")
+                    parsed_args = raw_input if isinstance(raw_input, dict) else {}
+                    tool_trace.append(self._summarize_tool_call(name, parsed_args))
+                    result_text = tool_executor(name, parsed_args)
+                    tool_result_blocks.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": str(tu.get("id") or ""),
+                            "content": result_text,
+                        }
+                    )
+
+                if step == max_steps:
+                    tool_result_blocks.append(
+                        {
+                            "type": "text",
+                            "text": (
+                                "You have reached the tool inspection limit. "
+                                "Please produce your final code review now based on what you inspected."
+                            ),
+                        }
+                    )
+                messages.append({"role": "user", "content": tool_result_blocks})
+
+        raise CLIProxyError("Agentic Anthropic loop exited unexpectedly without a final response.")
+
+    @staticmethod
+    def _summarize_tool_call(name: str, args: dict[str, Any]) -> str:
+        if name == "read_file":
+            path = args.get("path", "")
+            start = args.get("start_line")
+            end = args.get("end_line")
+            if start or end:
+                return f"read_file({path}:{start or 1}-{end or 'end'})"
+            return f"read_file({path})"
+        if name == "search_code":
+            return f"search_code({args.get('query', '')!r})"
+        if name == "list_files":
+            return f"list_files({args.get('subdir') or '.'})"
+        if name == "git_diff":
+            return f"git_diff(ref={args.get('ref') or 'working-tree'})"
+        return f"{name}()"
 
     @staticmethod
     def _normalize_usage(raw_usage: Any) -> dict[str, int] | None:

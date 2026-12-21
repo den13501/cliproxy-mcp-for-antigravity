@@ -13,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
 from cliproxy_mcp.client import (
+    AgenticResponse,
     CLIProxyClient,
     CLIProxyConfig,
     CLIProxyError,
@@ -20,6 +21,7 @@ from cliproxy_mcp.client import (
     ModelResponse,
 )
 from cliproxy_mcp.preferences import Preferences, PreferencesStore
+from cliproxy_mcp.workspace import READONLY_TOOL_SPECS, WorkspaceSandbox
 
 APP_URI = "ui://cliproxy/app.html"
 DEFAULT_APP_HTML_PATH = Path(__file__).parent / "ui" / "app.html"
@@ -252,6 +254,59 @@ async def list_models(filter: str | None = None) -> str:
     return "\n".join(_format_model_line(info) for info in infos)
 
 
+REVIEW_SYSTEM_PROMPT = """You are a rigorous senior software engineer performing a code review.
+You have read-only tools (`list_files`, `read_file`, `search_code`, `git_diff`) to inspect the repository directly.
+
+Rules for a high-quality review:
+1. NEVER guess about code you have not seen. If a diff calls a helper, references a type, or touches shared state, use `search_code` or `read_file` to verify callers, definitions, and tests before making claims.
+2. Prioritize real defects: correctness bugs, edge cases, security/injection issues, concurrency/race conditions, resource leaks, broken contracts, and missing test coverage.
+3. Group findings by severity: **Critical**, **High**, **Medium**, **Low / Nit**.
+4. For every finding, cite exact `path:line`, explain the concrete failure mode, and suggest a specific fix.
+5. If no real issues are found after verifying the surrounding code, say so clearly and briefly note what you verified.
+6. Respond in the same language as the user's focus/request (default Traditional Chinese if unspecified)."""
+
+
+def _format_agentic_response(
+    resp: AgenticResponse,
+    *,
+    include_reasoning: bool = False,
+) -> str:
+    header_parts = [
+        f"Model: {resp.model}",
+        f"Protocol: {resp.protocol}",
+        f"Steps: {resp.steps}",
+    ]
+    if resp.usage:
+        in_tok = resp.usage.get("input_tokens")
+        out_tok = resp.usage.get("output_tokens")
+        if in_tok is not None and out_tok is not None:
+            header_parts.append(f"Usage: {in_tok} in / {out_tok} out")
+    sections: list[str] = [f"[{' | '.join(header_parts)}]"]
+    if resp.tool_trace:
+        trace_lines = "\n".join(f"- `{item}`" for item in resp.tool_trace)
+        sections.append(f"### Inspected via Read-Only Tools ({len(resp.tool_trace)})\n{trace_lines}")
+    if include_reasoning and resp.reasoning:
+        sections.append(f"<reasoning>\n{resp.reasoning}\n</reasoning>")
+    sections.append(resp.content or "(empty response)")
+    return "\n\n".join(sections)
+
+
+def _attach_workspace_files(
+    prompt: str,
+    workspace_dir: str | None,
+    file_paths: list[str] | None,
+) -> str:
+    if not file_paths:
+        return prompt
+    if not workspace_dir:
+        raise CLIProxyError("workspace_dir is required when file_paths is provided.")
+    sandbox = WorkspaceSandbox(workspace_dir)
+    blocks = [prompt, "\n---\n## Attached Files (read directly from workspace)"]
+    for rel in file_paths:
+        blocks.append(f"\n### {rel}\n```\n{sandbox.read_file(rel)}\n```")
+    return "\n".join(blocks)
+
+
 @mcp.tool()
 async def ask_model(
     prompt: str,
@@ -262,10 +317,14 @@ async def ask_model(
     reasoning_effort: ReasoningEffort | None = None,
     protocol: Literal["auto", "openai", "anthropic"] = "auto",
     include_reasoning: bool = False,
+    workspace_dir: str | None = None,
+    file_paths: list[str] | None = None,
 ) -> str:
     """Ask a single prompt to a model hosted on your CLIProxy.
 
     Uses per-model protocol and reasoning defaults saved in CLIProxy preferences when omitted.
+    Optionally pass `workspace_dir` + `file_paths` so the MCP server reads files directly from disk
+    without consuming host agent tokens to copy file contents.
 
     Args:
         prompt: The user prompt to send to the model.
@@ -276,7 +335,10 @@ async def ask_model(
         reasoning_effort: Optional reasoning effort ("off", "low", "medium", "high", "xhigh").
         protocol: API protocol to use ("auto", "openai", or "anthropic").
         include_reasoning: Whether to include reasoning/thinking output when returned by the model.
+        workspace_dir: Optional workspace root directory (required if `file_paths` is set).
+        file_paths: Optional list of relative file paths inside `workspace_dir` to attach automatically.
     """
+    full_prompt = _attach_workspace_files(prompt, workspace_dir, file_paths)
     config = CLIProxyConfig.from_env()
     prefs = _get_prefs_store().load()
     target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
@@ -289,7 +351,7 @@ async def ask_model(
     )
     client = CLIProxyClient(config)
     resp = await client.chat(
-        [{"role": "user", "content": prompt}],
+        [{"role": "user", "content": full_prompt}],
         model=target_model,
         system_prompt=system_prompt,
         temperature=temperature,
@@ -298,6 +360,93 @@ async def ask_model(
         protocol=resolved_protocol,
     )
     return _format_response(resp, include_reasoning=include_reasoning)
+
+
+@mcp.tool()
+async def review_code(
+    workspace_dir: str,
+    focus: str | None = None,
+    model: str | None = None,
+    file_paths: list[str] | None = None,
+    include_git_diff: bool = True,
+    staged_only: bool = False,
+    git_ref: str | None = None,
+    max_steps: int = 8,
+    reasoning_effort: ReasoningEffort | None = None,
+    protocol: Literal["auto", "openai", "anthropic"] = "auto",
+    include_reasoning: bool = False,
+) -> str:
+    """Run an agentic read-only code review using a CLIProxy model.
+
+    The MCP server reads git diff / specified files directly from `workspace_dir` and gives the
+    remote model sandboxed read-only tools (`list_files`, `read_file`, `search_code`, `git_diff`)
+    so it can verify callers, definitions, and tests on its own before producing findings.
+
+    Args:
+        workspace_dir: Absolute path to the repository/workspace root to review.
+        focus: Optional review instructions or areas of concern (e.g. "check concurrency & error handling").
+        model: Target model ID (e.g. "gpt-6.3-astra", "claude-opus-5-5"). Uses CLIPROXY_DEFAULT_MODEL if omitted.
+        file_paths: Optional relative file paths to pre-load into the initial review context.
+        include_git_diff: Whether to automatically include `git status` and `git diff` (default: true).
+        staged_only: When `include_git_diff` is true, inspect only staged changes (`git diff --cached`).
+        git_ref: Optional git ref/range for diff (e.g. "HEAD~1", "main...HEAD").
+        max_steps: Maximum tool-calling rounds the remote reviewer may take (default: 8, max: 20).
+        reasoning_effort: Optional reasoning effort override ("off", "low", "medium", "high", "xhigh").
+        protocol: API protocol override ("auto" uses saved/inferred model preference).
+        include_reasoning: Whether to include reasoning/thinking output in the final report.
+    """
+    sandbox = WorkspaceSandbox(workspace_dir)
+    config = CLIProxyConfig.from_env()
+    prefs = _get_prefs_store().load()
+    target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
+        model,
+        config,
+        prefs,
+        protocol=protocol,
+        reasoning_effort=reasoning_effort,
+        max_tokens=None,
+    )
+
+    prompt_sections: list[str] = [
+        f"Please review the codebase at `{sandbox.root.name}`.",
+    ]
+    if focus and focus.strip():
+        prompt_sections.append(f"## Review Focus\n{focus.strip()}")
+
+    if include_git_diff:
+        status = sandbox.git_status()
+        diff = sandbox.git_diff(staged=staged_only, ref=git_ref, paths=file_paths)
+        prompt_sections.append(f"## Git Status\n```\n{status}\n```")
+        prompt_sections.append(f"## Git Diff\n```diff\n{diff}\n```")
+
+    if file_paths:
+        prompt_sections.append("## Requested Files")
+        for rel in file_paths:
+            prompt_sections.append(f"### {rel}\n```\n{sandbox.read_file(rel)}\n```")
+
+    if not include_git_diff and not file_paths:
+        prompt_sections.append(
+            "## Top-level Files\n```\n" + sandbox.list_files(max_results=100) + "\n```"
+        )
+
+    prompt_sections.append(
+        "Use your read-only tools (`read_file`, `search_code`, `list_files`, `git_diff`) "
+        "to inspect any surrounding context, callers, or tests you need before writing the final review."
+    )
+
+    client = CLIProxyClient(config)
+    resp = await client.agentic_chat(
+        "\n\n".join(prompt_sections),
+        tools=READONLY_TOOL_SPECS,
+        tool_executor=sandbox.execute_tool,
+        model=target_model,
+        system_prompt=REVIEW_SYSTEM_PROMPT,
+        max_tokens=resolved_max_tokens,
+        reasoning_effort=resolved_effort,
+        protocol=resolved_protocol,
+        max_steps=max_steps,
+    )
+    return _format_agentic_response(resp, include_reasoning=include_reasoning)
 
 
 @mcp.tool()
