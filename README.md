@@ -2,12 +2,13 @@
 
 一個輕量的 **MCP (Model Context Protocol) Server**，讓你可以在 **Google Antigravity**（或其他支援 MCP 的客戶端）中靈活調用自己架設的 **CLIProxy** 上的各種模型（支援 OpenAI `/v1/chat/completions` 與 Anthropic `/v1/messages` 格式）。
 
-## 提供的工具（Tools）
+## 提供的工具（Tools）與互動介面（MCP App）
 
 - `list_models(filter?)`：列出 CLIProxy 上可用的模型清單，支援關鍵字篩選（例如 `"astra"`、`"claude"`）。
 - `ask_model(prompt, model?, system_prompt?, temperature?, max_tokens?, reasoning_effort?, protocol?, include_reasoning?)`：向指定模型發送單輪提問。
 - `chat_with_model(messages, ...)`：向指定模型發送多輪對話。
-- `compare_models(prompt, models, ...)`：平行同時詢問多個模型，快速取得第二意見並比較回覆與耗時。
+- `compare_models(prompt, models, ...)`：平行同時詢問多個模型，並在對話中渲染互動式並排對照卡片。
+- `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，會同時出現在 Antigravity 的**右側面板 `+` 選單**與**左側邊欄**，支援搜尋與多選模型、調整 `reasoning_effort`／協定、檢視推理過程，並一鍵將回覆附加到對話 Context。
 
 ## 環境變數
 

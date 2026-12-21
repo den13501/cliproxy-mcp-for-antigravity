@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CLIProxy Playground</title>
+  <style>
+/* __INLINE_CSS__ */
+  </style>
+</head>
+<body>
+  <div id="root" class="shell">
+    <header class="header">
+      <div class="title-group">
+        <span class="title">CLIProxy</span>
+        <span id="model-count" class="badge">Loading...</span>
+      </div>
+      <div class="header-actions">
+        <button id="btn-refresh" class="btn btn-ghost" type="button" title="重新整理模型清單">↻ 更新模型</button>
+      </div>
+    </header>
+
+    <section id="playground-panel" class="panel">
+      <div class="picker-bar">
+        <input id="model-search" class="input" type="search" placeholder="搜尋模型（例如 astra, claude, deepseek）..." />
+        <div class="filter-pills" id="filter-pills">
+          <button class="pill active" data-group="all" type="button">全部</button>
+          <button class="pill" data-group="gpt" type="button">GPT</button>
+          <button class="pill" data-group="claude" type="button">Claude</button>
+          <button class="pill" data-group="other" type="button">其他</button>
+        </div>
+      </div>
+
+      <div id="selected-bar" class="selected-bar hidden"></div>
+      <div id="model-list" class="model-list" aria-label="Available models"></div>
+
+      <div class="controls-row">
+        <label class="field">
+          <span>Reasoning</span>
+          <select id="reasoning-select" class="select">
+            <option value="">預設</option>
+            <option value="low">low</option>
+            <option value="medium" selected>medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Protocol</span>
+          <select id="protocol-select" class="select">
+            <option value="auto" selected>auto</option>
+            <option value="openai">openai</option>
+            <option value="anthropic">anthropic</option>
+          </select>
+        </label>
+        <label class="checkbox-field">
+          <input id="show-reasoning" type="checkbox" />
+          <span>顯示推理過程</span>
+        </label>
+      </div>
+
+      <details class="system-details">
+        <summary>System Prompt（選填）</summary>
+        <textarea id="system-input" class="textarea textarea-sm" rows="2" placeholder="輸入系統指令..."></textarea>
+      </details>
+
+      <div class="composer">
+        <textarea id="prompt-input" class="textarea" rows="3" placeholder="輸入要問 CLIProxy 模型的問題...（Ctrl + Enter 送出）"></textarea>
+        <div class="composer-footer">
+          <span id="status-text" class="status-text">請選擇 1 個或多個模型</span>
+          <button id="btn-run" class="btn btn-primary" type="button">送出查詢</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="inline-banner" class="inline-banner hidden">
+      <div class="inline-label">Prompt</div>
+      <div id="inline-prompt" class="inline-prompt"></div>
+    </section>
+
+    <section id="results" class="results"></section>
+  </div>
+  <script>
+/* __INLINE_JS__ */
+  </script>
+</body>
+</html>

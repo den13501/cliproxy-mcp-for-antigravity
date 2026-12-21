@@ -136,3 +136,25 @@ async def test_http_error_raises_cliproxy_error() -> None:
 
     with pytest.raises(CLIProxyError, match="HTTP 502"):
         await client.list_models()
+
+
+async def test_mcp_app_resource_and_tool_metadata() -> None:
+    from cliproxy_mcp.server import APP_URI, mcp, playground_app_html
+
+    html = playground_app_html()
+    assert "<!DOCTYPE html>" in html
+    assert "CLIProxy Playground" in html
+
+    resources = await mcp.list_resources()
+    ui_resources = [r for r in resources if str(r.uri) == APP_URI]
+    assert len(ui_resources) == 1
+    assert ui_resources[0].mime_type == "text/html;profile=mcp-app"
+
+    tools = {t.name: t for t in await mcp.list_tools()}
+    assert {"list_models", "ask_model", "chat_with_model", "compare_models", "open_playground", "app_get_state", "app_run_models"} <= set(tools)
+    assert tools["compare_models"].meta["ui"]["resourceUri"] == APP_URI
+    assert tools["open_playground"].meta["ui"]["resourceUri"] == APP_URI
+    assert len(tools["open_playground"].meta["com.google.antigravity/ui"]["entrypoints"]) == 2
+    assert tools["app_get_state"].meta["ui"]["visibility"] == ["app"]
+    assert tools["app_run_models"].meta["ui"]["visibility"] == ["app"]
+

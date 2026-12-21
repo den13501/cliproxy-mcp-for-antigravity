@@ -6,3 +6,4 @@ dist/
 build/
 *.egg-info/
 .env
+ui/node_modules/
