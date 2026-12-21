@@ -55,9 +55,9 @@
 }
 ```
 
-### 方式 B：推送到 GitHub 後，在任何其他電腦免 clone 直接使用（推薦）
+### 方式 B：從 GitHub 直接執行（免 clone，適合其他電腦）
 
-將本專案推到你的 GitHub Repo 後，其他電腦只要有安裝 `uv`，直接在 `mcp_config.json` 填入：
+其他電腦只要有安裝 `uv`，直接在 `mcp_config.json` 填入：
 
 ```json
 {
@@ -66,7 +66,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/<your-username>/cliproxy-mcp-for-antigravity",
+        "git+https://github.com/den13501/cliproxy-mcp-for-antigravity",
         "cliproxy-mcp-for-antigravity"
       ],
       "env": {
