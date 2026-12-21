@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from pathlib import Path
@@ -419,7 +420,7 @@ async def app_get_state() -> CallToolResult:
     """App-only tool: reload available models, metadata, and saved preferences."""
     state = await _load_playground_state()
     return CallToolResult(
-        content=[TextContent(type="text", text=f"Loaded {len(state['models'])} models.")],
+        content=[TextContent(type="text", text=json.dumps(state, ensure_ascii=False))],
         structured_content=state,
     )
 
@@ -437,9 +438,10 @@ async def app_save_preferences(
             model_settings=model_settings,
         )
     )
+    payload = {"preferences": saved.to_dict()}
     return CallToolResult(
-        content=[TextContent(type="text", text="Saved CLIProxy preferences.")],
-        structured_content={"preferences": saved.to_dict()},
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
     )
 
 
@@ -463,13 +465,14 @@ async def app_run_models(
         for item in results:
             item["reasoning"] = None
 
+    payload = {
+        "mode": "playground",
+        "prompt": prompt,
+        "results": results,
+    }
     return CallToolResult(
-        content=[TextContent(type="text", text=_format_comparison_markdown(results))],
-        structured_content={
-            "mode": "playground",
-            "prompt": prompt,
-            "results": results,
-        },
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
     )
 
 

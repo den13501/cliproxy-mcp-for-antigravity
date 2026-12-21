@@ -692,6 +692,42 @@ function applyPayload(payload: StructuredPayload | undefined): void {
   }
 }
 
+function extractToolPayload(res: unknown): { payload?: StructuredPayload; errorText?: string } {
+  if (!res || typeof res !== "object") {
+    return { errorText: "工具未回傳任何資料" };
+  }
+  const obj = res as {
+    isError?: boolean;
+    structuredContent?: unknown;
+    content?: Array<{ type?: string; text?: string }>;
+  };
+
+  const textBlock = Array.isArray(obj.content)
+    ? obj.content.find((c) => c?.type === "text" && typeof c.text === "string")?.text
+    : undefined;
+
+  if (obj.isError) {
+    return { errorText: textBlock || "MCP 工具執行失敗 (isError=true)" };
+  }
+
+  if (obj.structuredContent && typeof obj.structuredContent === "object") {
+    return { payload: obj.structuredContent as StructuredPayload };
+  }
+
+  if (textBlock) {
+    try {
+      const parsed = JSON.parse(textBlock);
+      if (parsed && typeof parsed === "object") {
+        return { payload: parsed as StructuredPayload };
+      }
+    } catch {
+      return { errorText: textBlock };
+    }
+  }
+
+  return { errorText: "工具回傳格式缺少 structuredContent 與 JSON content" };
+}
+
 async function refreshModels(): Promise<void> {
   elBtnRefresh.disabled = true;
   elStatusText.textContent = "正在從 CLIProxy 取得模型清單...";
@@ -700,7 +736,12 @@ async function refreshModels(): Promise<void> {
       name: "app_get_state",
       arguments: {},
     });
-    applyPayload(res.structuredContent as StructuredPayload | undefined);
+    const { payload, errorText } = extractToolPayload(res);
+    if (errorText) {
+      elStatusText.textContent = `更新失敗：${errorText}`;
+      return;
+    }
+    applyPayload(payload);
     elStatusText.textContent = `已更新 ${allModels.length} 個模型`;
   } catch (err) {
     elStatusText.textContent = `更新失敗：${err instanceof Error ? err.message : String(err)}`;
@@ -748,11 +789,32 @@ async function runQuery(): Promise<void> {
       name: "app_run_models",
       arguments: args,
     });
-    const payload = res.structuredContent as StructuredPayload | undefined;
-    renderResults(payload?.results || []);
-    elStatusText.textContent = `完成（${payload?.results?.length ?? 0} 個模型）`;
+    const { payload, errorText } = extractToolPayload(res);
+    if (errorText) {
+      elResults.innerHTML = "";
+      const card = document.createElement("div");
+      card.className = "card error";
+      const body = document.createElement("div");
+      body.className = "card-body card-error";
+      body.textContent = errorText;
+      card.appendChild(body);
+      elResults.appendChild(card);
+      elStatusText.textContent = "查詢發生錯誤";
+      return;
+    }
+
+    const items = payload?.results || [];
+    renderResults(items);
+    elStatusText.textContent = `完成（${items.length} 個模型）`;
   } catch (err) {
-    elResults.innerHTML = `<div class="card error"><div class="card-body card-error">${err instanceof Error ? err.message : String(err)}</div></div>`;
+    elResults.innerHTML = "";
+    const card = document.createElement("div");
+    card.className = "card error";
+    const body = document.createElement("div");
+    body.className = "card-body card-error";
+    body.textContent = err instanceof Error ? err.message : String(err);
+    card.appendChild(body);
+    elResults.appendChild(card);
     elStatusText.textContent = "查詢發生錯誤";
   } finally {
     isRunning = false;
