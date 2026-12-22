@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -46,6 +49,7 @@ class CLIProxyConfig:
     base_url: str
     api_key: str = ""
     default_model: str = ""
+    default_image_model: str = "gpt-image-2.6"
     default_protocol: str = "openai"
     timeout: float = 180.0
     anthropic_version: str = "2023-06-01"
@@ -79,6 +83,8 @@ class CLIProxyConfig:
             base_url=normalize_base_url(base_url),
             api_key=os.environ.get("CLIPROXY_API_KEY", "").strip(),
             default_model=os.environ.get("CLIPROXY_DEFAULT_MODEL", "").strip(),
+            default_image_model=os.environ.get("CLIPROXY_DEFAULT_IMAGE_MODEL", "gpt-image-2.6").strip()
+            or "gpt-image-2.6",
             default_protocol=protocol,
             timeout=timeout,
             anthropic_version=os.environ.get("CLIPROXY_ANTHROPIC_VERSION", "2023-06-01").strip(),
@@ -153,6 +159,29 @@ class AgenticResponse:
     explore_effort: str | None = None
     final_effort: str | None = None
     stopped_by_time_budget: bool = False
+
+
+@dataclass(frozen=True)
+class GeneratedImage:
+    """Single generated or edited image payload returned by CLIProxy."""
+
+    data: bytes
+    mime_type: str
+    revised_prompt: str | None = None
+    generation_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ImageGenerationResponse:
+    """Normalized response from `/v1/images/generations` or `/v1/images/edits`."""
+
+    model: str
+    images: list[GeneratedImage]
+    output_format: str = "png"
+    size: str | None = None
+    quality: str | None = None
+    background: str | None = None
+    usage: dict[str, Any] | None = None
 
 
 class CLIProxyClient:
@@ -1365,6 +1394,204 @@ class CLIProxyClient:
                     parts.append(item["text"])
             return "\n".join(parts)
         return str(content)
+
+    def _auth_only_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return headers
+
+    @staticmethod
+    def _format_to_mime(output_format: str) -> str:
+        fmt = output_format.strip().lower().lstrip(".")
+        if fmt in {"jpg", "jpeg"}:
+            return "image/jpeg"
+        if fmt == "webp":
+            return "image/webp"
+        return "image/png"
+
+    @staticmethod
+    def _guess_image_mime(filename: str) -> str:
+        guessed, _ = mimetypes.guess_type(filename)
+        if guessed and guessed.startswith("image/"):
+            return guessed
+        return "image/png"
+
+    async def generate_image(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        size: str | None = None,
+        quality: str | None = None,
+        background: str | None = None,
+        output_format: str = "png",
+        n: int = 1,
+    ) -> ImageGenerationResponse:
+        """Generate image(s) via OpenAI-compatible `POST /v1/images/generations`."""
+        target_model = (model or self.config.default_image_model).strip()
+        if not target_model:
+            raise CLIProxyError("No image model specified.")
+
+        count = max(1, min(int(n or 1), 4))
+        fmt = (output_format or "png").strip().lower()
+        if fmt == "jpg":
+            fmt = "jpeg"
+
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "prompt": prompt,
+            "n": count,
+        }
+        if size and size != "auto":
+            payload["size"] = size
+        if quality and quality != "auto":
+            payload["quality"] = quality
+        if background and background != "auto":
+            payload["background"] = background
+        if fmt in {"png", "jpeg", "webp"}:
+            payload["output_format"] = fmt
+
+        async with self._build_client() as client:
+            resp = await client.post(
+                "/images/generations",
+                headers=self._openai_headers(),
+                json=payload,
+            )
+            self._raise_for_status(resp)
+            data = resp.json()
+            return await self._parse_image_response(client, data, fallback_model=target_model, default_format=fmt)
+
+    async def edit_image(
+        self,
+        prompt: str,
+        reference_images: list[tuple[str, bytes, str]],
+        *,
+        mask: tuple[str, bytes, str] | None = None,
+        model: str | None = None,
+        size: str | None = None,
+        quality: str | None = None,
+        background: str | None = None,
+        output_format: str = "png",
+        input_fidelity: str | None = None,
+        n: int = 1,
+    ) -> ImageGenerationResponse:
+        """Edit or transform image(s) using reference images via `POST /v1/images/edits`.
+
+        `reference_images` is a list of `(filename, image_bytes, mime_type)` tuples.
+        """
+        if not reference_images:
+            raise CLIProxyError("At least one reference image is required for edit_image.")
+
+        target_model = (model or self.config.default_image_model).strip()
+        if not target_model:
+            raise CLIProxyError("No image model specified.")
+
+        count = max(1, min(int(n or 1), 4))
+        fmt = (output_format or "png").strip().lower()
+        if fmt == "jpg":
+            fmt = "jpeg"
+
+        form_data: dict[str, str] = {
+            "model": target_model,
+            "prompt": prompt,
+            "n": str(count),
+        }
+        if size and size != "auto":
+            form_data["size"] = size
+        if quality and quality != "auto":
+            form_data["quality"] = quality
+        if background and background != "auto":
+            form_data["background"] = background
+        if fmt in {"png", "jpeg", "webp"}:
+            form_data["output_format"] = fmt
+        if input_fidelity and input_fidelity in {"low", "high"}:
+            form_data["input_fidelity"] = input_fidelity
+
+        def _build_files(field_name: str) -> list[tuple[str, tuple[str, bytes, str]]]:
+            files_list: list[tuple[str, tuple[str, bytes, str]]] = [
+                (field_name, (fname, raw, mime)) for fname, raw, mime in reference_images
+            ]
+            if mask is not None:
+                files_list.append(("mask", mask))
+            return files_list
+
+        async with self._build_client() as client:
+            resp = await client.post(
+                "/images/edits",
+                headers=self._auth_only_headers(),
+                data=form_data,
+                files=_build_files("image[]"),
+            )
+            if resp.status_code == 400 and len(reference_images) == 1:
+                # Fallback for proxies expecting singular `image` field instead of `image[]`
+                resp = await client.post(
+                    "/images/edits",
+                    headers=self._auth_only_headers(),
+                    data=form_data,
+                    files=_build_files("image"),
+                )
+            self._raise_for_status(resp)
+            data = resp.json()
+            return await self._parse_image_response(client, data, fallback_model=target_model, default_format=fmt)
+
+    async def _parse_image_response(
+        self,
+        client: httpx.AsyncClient,
+        data: dict[str, Any],
+        *,
+        fallback_model: str,
+        default_format: str,
+    ) -> ImageGenerationResponse:
+        raw_items = data.get("data")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise CLIProxyError(f"Unexpected image API response (no data): {data!r}")
+
+        resolved_format = str(data.get("output_format") or default_format or "png").lower()
+        if resolved_format == "jpg":
+            resolved_format = "jpeg"
+        default_mime = self._format_to_mime(resolved_format)
+
+        images: list[GeneratedImage] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            b64 = item.get("b64_json")
+            url = item.get("url")
+            mime = default_mime
+            if isinstance(b64, str) and b64.strip():
+                raw_bytes = base64.b64decode(b64)
+            elif isinstance(url, str) and url.strip():
+                dl = await client.get(url)
+                self._raise_for_status(dl)
+                raw_bytes = dl.content
+                dl_ctype = dl.headers.get("content-type", "").split(";")[0].strip().lower()
+                if dl_ctype.startswith("image/"):
+                    mime = dl_ctype
+            else:
+                continue
+
+            images.append(
+                GeneratedImage(
+                    data=raw_bytes,
+                    mime_type=mime,
+                    revised_prompt=item.get("revised_prompt") if isinstance(item.get("revised_prompt"), str) else None,
+                    generation_id=item.get("generation_id") if isinstance(item.get("generation_id"), str) else None,
+                )
+            )
+
+        if not images:
+            raise CLIProxyError("Image API returned no usable image payloads (missing b64_json/url).")
+
+        return ImageGenerationResponse(
+            model=str(data.get("model") or fallback_model),
+            images=images,
+            output_format=resolved_format,
+            size=str(data.get("size")) if data.get("size") else None,
+            quality=str(data.get("quality")) if data.get("quality") else None,
+            background=str(data.get("background")) if data.get("background") else None,
+            usage=data.get("usage") if isinstance(data.get("usage"), dict) else None,
+        )
 
     @staticmethod
     def _raise_for_status(resp: httpx.Response) -> None:

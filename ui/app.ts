@@ -63,19 +63,48 @@ interface JobSummary {
   error?: string | null;
 }
 
+interface GeneratedImageItem {
+  image_id: string;
+  path: string;
+  mime_type: string;
+  bytes: number;
+  model: string;
+  size?: string | null;
+  quality?: string | null;
+  background?: string | null;
+  elapsed?: number;
+  prompt?: string;
+  revised_prompt?: string | null;
+}
+
+interface RefImageAttachment {
+  key: string;
+  name: string;
+  previewUrl: string;
+  dataUrl?: string;
+  imageId?: string;
+}
+
 interface StructuredPayload {
-  mode?: "playground" | "compare";
+  mode?: "playground" | "compare" | "image";
+  action?: "generate" | "edit";
   models?: Array<ModelInfoItem | string>;
   default_model?: string;
+  default_image_model?: string;
   default_protocol?: string;
   preferences?: PreferencesData;
   jobs?: JobSummary[];
+  recent_images?: GeneratedImageItem[];
+  images?: GeneratedImageItem[];
+  data_url?: string;
   prompt?: string;
+  model?: string;
+  elapsed?: number;
   results?: QueryResultItem[];
   error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "0.3.0" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "0.4.0" }, {});
 
 let allModels: ModelInfoItem[] = [];
 let modelById = new Map<string, ModelInfoItem>();
@@ -83,13 +112,19 @@ let pinnedModels: string[] = [];
 let modelSettings: Record<string, ModelSetting> = {};
 let selectedModels: string[] = [];
 let defaultProtocol: Protocol = "openai";
+let defaultImageModel = "gpt-image-2.6";
 
-let activeTab: "playground" | "monitor" = "playground";
+let activeTab: "playground" | "image" | "monitor" = "playground";
 let isInlineCompareMode = false;
 let currentJobs: JobSummary[] = [];
 let pollTimer: number | null = null;
 let pollInFlight = false;
 let hasAutoSwitchedToMonitor = false;
+
+let refImages: RefImageAttachment[] = [];
+let studioImages: GeneratedImageItem[] = [];
+let imageDataUrlCache = new Map<string, string>();
+let isGeneratingImage = false;
 
 let activeGroup: "all" | "gpt" | "claude" | "other" = "all";
 let searchQuery = "";
@@ -103,8 +138,23 @@ const elBtnToggleCatalog = document.getElementById("btn-toggle-catalog") as HTML
 const elBtnRefresh = document.getElementById("btn-refresh") as HTMLButtonElement;
 const elViewTabs = document.getElementById("view-tabs")!;
 const elTabPlayground = document.getElementById("tab-playground") as HTMLButtonElement;
+const elTabImage = document.getElementById("tab-image") as HTMLButtonElement;
 const elTabMonitor = document.getElementById("tab-monitor") as HTMLButtonElement;
 const elMonitorBadge = document.getElementById("monitor-badge")!;
+const elImagePanel = document.getElementById("image-panel")!;
+const elImgModelSelect = document.getElementById("img-model-select") as HTMLSelectElement;
+const elImgSizeSelect = document.getElementById("img-size-select") as HTMLSelectElement;
+const elImgQualitySelect = document.getElementById("img-quality-select") as HTMLSelectElement;
+const elImgBgSelect = document.getElementById("img-bg-select") as HTMLSelectElement;
+const elImgFormatSelect = document.getElementById("img-format-select") as HTMLSelectElement;
+const elImgNSelect = document.getElementById("img-n-select") as HTMLSelectElement;
+const elImgRefInput = document.getElementById("img-ref-input") as HTMLInputElement;
+const elImgRefList = document.getElementById("img-ref-list")!;
+const elImgOutputPath = document.getElementById("img-output-path") as HTMLInputElement;
+const elImgPromptInput = document.getElementById("img-prompt-input") as HTMLTextAreaElement;
+const elImgStatusText = document.getElementById("img-status-text")!;
+const elBtnImgRun = document.getElementById("btn-img-run") as HTMLButtonElement;
+const elImgGallery = document.getElementById("img-gallery")!;
 const elMonitorPanel = document.getElementById("monitor-panel")!;
 const elMonitorStatus = document.getElementById("monitor-status")!;
 const elBtnRefreshJobs = document.getElementById("btn-refresh-jobs") as HTMLButtonElement;
@@ -656,19 +706,304 @@ function renderResults(items: QueryResultItem[]): void {
   }
 }
 
-function setActiveTab(tab: "playground" | "monitor"): void {
+function setActiveTab(tab: "playground" | "image" | "monitor"): void {
   if (isInlineCompareMode) return;
   activeTab = tab;
   elTabPlayground.classList.toggle("active", tab === "playground");
+  elTabImage.classList.toggle("active", tab === "image");
   elTabMonitor.classList.toggle("active", tab === "monitor");
   elPlaygroundPanel.classList.toggle("hidden", tab !== "playground");
   elResults.classList.toggle("hidden", tab !== "playground");
+  elImagePanel.classList.toggle("hidden", tab !== "image");
   elMonitorPanel.classList.toggle("hidden", tab !== "monitor");
   if (tab === "monitor") {
     elBtnToggleCatalog.classList.add("hidden");
     void pollJobsNow();
+  } else if (tab === "image") {
+    elBtnToggleCatalog.classList.add("hidden");
+    populateImageModels();
+    renderImageGallery(elImgGallery, studioImages, true);
   } else {
     renderModelPicker();
+  }
+}
+
+function populateImageModels(): void {
+  const imageModels = allModels
+    .map((m) => m.id)
+    .filter((id) => id.toLowerCase().includes("image") || id.toLowerCase().includes("dall"));
+  const options = imageModels.length > 0 ? imageModels : [defaultImageModel];
+  const prev = elImgModelSelect.value;
+  elImgModelSelect.innerHTML = "";
+  for (const id of options) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = id;
+    elImgModelSelect.appendChild(opt);
+  }
+  if (prev && options.includes(prev)) {
+    elImgModelSelect.value = prev;
+  } else if (options.includes(defaultImageModel)) {
+    elImgModelSelect.value = defaultImageModel;
+  }
+}
+
+function renderRefImages(): void {
+  elImgRefList.innerHTML = "";
+  if (refImages.length === 0) {
+    elImgRefList.classList.add("hidden");
+    if (!isGeneratingImage) {
+      elImgStatusText.textContent = "就緒（文字生圖模式）";
+      elBtnImgRun.textContent = "生成圖片";
+    }
+    return;
+  }
+  elImgRefList.classList.remove("hidden");
+  for (const ref of refImages) {
+    const thumb = document.createElement("div");
+    thumb.className = "ref-thumb";
+    thumb.title = ref.name;
+
+    const img = document.createElement("img");
+    img.src = ref.previewUrl;
+    img.alt = ref.name;
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "ref-thumb-remove";
+    rm.textContent = "×";
+    rm.title = "移除參考圖";
+    rm.addEventListener("click", () => {
+      refImages = refImages.filter((r) => r.key !== ref.key);
+      renderRefImages();
+    });
+
+    thumb.append(img, rm);
+    elImgRefList.appendChild(thumb);
+  }
+  if (!isGeneratingImage) {
+    elImgStatusText.textContent = `已附 ${refImages.length} 張參考圖（改圖／風格轉換模式）`;
+    elBtnImgRun.textContent = "依參考圖改圖";
+  }
+}
+
+async function fetchImageDataUrl(imageId: string): Promise<string | null> {
+  const cached = imageDataUrlCache.get(imageId);
+  if (cached) return cached;
+  try {
+    const res = await app.callServerTool({
+      name: "app_read_image",
+      arguments: { image_id: imageId },
+    });
+    const { payload } = extractToolPayload(res);
+    if (payload?.data_url) {
+      imageDataUrlCache.set(imageId, payload.data_url);
+      return payload.data_url;
+    }
+  } catch {
+    // Ignore preview load error
+  }
+  return null;
+}
+
+function renderImageGallery(
+  container: HTMLElement,
+  images: GeneratedImageItem[],
+  allowUseAsRef: boolean
+): void {
+  container.innerHTML = "";
+  if (images.length === 0) return;
+
+  for (const item of images) {
+    const card = document.createElement("article");
+    card.className = "img-card";
+
+    const header = document.createElement("div");
+    header.className = "card-header";
+    const title = document.createElement("div");
+    title.className = "card-model";
+    title.textContent = item.model;
+
+    const meta = document.createElement("div");
+    meta.className = "card-meta";
+    const bits: string[] = [];
+    if (item.size) bits.push(item.size);
+    if (item.quality) bits.push(item.quality);
+    if (item.bytes) bits.push(`${(item.bytes / 1024).toFixed(0)} KiB`);
+    if (typeof item.elapsed === "number" && item.elapsed > 0) bits.push(`${item.elapsed.toFixed(1)}s`);
+    meta.textContent = bits.join(" · ");
+    header.append(title, meta);
+    card.appendChild(header);
+
+    const wrap = document.createElement("div");
+    wrap.className = "img-preview-wrap";
+    wrap.innerHTML = `<span class="status-text">載入預覽中...</span>`;
+    card.appendChild(wrap);
+
+    void fetchImageDataUrl(item.image_id).then((dataUrl) => {
+      wrap.innerHTML = "";
+      if (dataUrl) {
+        const img = document.createElement("img");
+        img.src = dataUrl;
+        img.alt = item.prompt || item.model;
+        wrap.appendChild(img);
+      } else {
+        wrap.innerHTML = `<span class="status-text">預覽無法載入（請直接查看存檔路徑）</span>`;
+      }
+    });
+
+    const pathEl = document.createElement("div");
+    pathEl.className = "img-path";
+    pathEl.textContent = item.path;
+    card.appendChild(pathEl);
+
+    const actions = document.createElement("div");
+    actions.className = "card-actions";
+
+    const btnCopyPath = document.createElement("button");
+    btnCopyPath.type = "button";
+    btnCopyPath.className = "btn";
+    btnCopyPath.textContent = "複製路徑";
+    btnCopyPath.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(item.path);
+        btnCopyPath.textContent = "已複製 ✓";
+        setTimeout(() => (btnCopyPath.textContent = "複製路徑"), 1500);
+      } catch {
+        btnCopyPath.textContent = "無法複製";
+      }
+    });
+    actions.appendChild(btnCopyPath);
+
+    if (allowUseAsRef) {
+      const btnRef = document.createElement("button");
+      btnRef.type = "button";
+      btnRef.className = "btn";
+      btnRef.textContent = "當參考圖繼續改";
+      btnRef.addEventListener("click", async () => {
+        const previewUrl = (await fetchImageDataUrl(item.image_id)) || "";
+        const key = `id:${item.image_id}`;
+        if (!refImages.some((r) => r.key === key)) {
+          refImages = [
+            ...refImages,
+            {
+              key,
+              name: item.path.split(/[\\/]/).pop() || `${item.image_id}.png`,
+              previewUrl,
+              imageId: item.image_id,
+            },
+          ];
+          renderRefImages();
+        }
+        elImgPromptInput.focus();
+      });
+      actions.appendChild(btnRef);
+    }
+
+    if (canAttachContext) {
+      const btnAttach = document.createElement("button");
+      btnAttach.type = "button";
+      btnAttach.className = "btn";
+      btnAttach.textContent = "附加路徑到對話";
+      btnAttach.addEventListener("click", async () => {
+        btnAttach.disabled = true;
+        try {
+          await app.updateModelContext({
+            content: [
+              {
+                type: "text",
+                text: `[CLIProxy Generated Image (${item.model})]\nPath: ${item.path}\nPrompt: ${item.prompt || ""}`,
+                _meta: {
+                  "com.google.antigravity/ui": {
+                    label: `Image: ${item.path.split(/[\\/]/).pop() || item.image_id}`,
+                  },
+                },
+              },
+            ],
+          });
+          btnAttach.textContent = "已附加 ✓";
+          setTimeout(() => {
+            btnAttach.textContent = "附加路徑到對話";
+            btnAttach.disabled = false;
+          }, 1800);
+        } catch {
+          btnAttach.textContent = "附加失敗";
+          btnAttach.disabled = false;
+        }
+      });
+      actions.appendChild(btnAttach);
+    }
+
+    card.appendChild(actions);
+    container.appendChild(card);
+  }
+}
+
+async function runImageGeneration(): Promise<void> {
+  const prompt = elImgPromptInput.value.trim();
+  if (!prompt) {
+    elImgStatusText.textContent = "請先輸入生圖或改圖描述";
+    return;
+  }
+
+  isGeneratingImage = true;
+  elBtnImgRun.disabled = true;
+  const isEdit = refImages.length > 0;
+  const model = elImgModelSelect.value || defaultImageModel;
+  elImgStatusText.textContent = isEdit
+    ? `正在用 ${model} 依 ${refImages.length} 張參考圖改圖...`
+    : `正在用 ${model} 生成圖片...`;
+
+  try {
+    const commonArgs: Record<string, unknown> = {
+      prompt,
+      model,
+      size: elImgSizeSelect.value,
+      quality: elImgQualitySelect.value,
+      background: elImgBgSelect.value,
+      output_format: elImgFormatSelect.value,
+      n: Number(elImgNSelect.value) || 1,
+    };
+    const outPath = elImgOutputPath.value.trim();
+    if (outPath) commonArgs.output_path = outPath;
+
+    let res: unknown;
+    if (isEdit) {
+      const refIds = refImages.filter((r) => r.imageId).map((r) => r.imageId!);
+      const refDataUrls = refImages
+        .filter((r) => r.dataUrl)
+        .map((r) => ({ name: r.name, data_url: r.dataUrl! }));
+      res = await app.callServerTool({
+        name: "app_edit_image",
+        arguments: {
+          ...commonArgs,
+          reference_image_ids: refIds,
+          reference_data_urls: refDataUrls,
+        },
+      });
+    } else {
+      res = await app.callServerTool({
+        name: "app_generate_image",
+        arguments: commonArgs,
+      });
+    }
+
+    const { payload, errorText } = extractToolPayload(res);
+    if (errorText) {
+      elImgStatusText.textContent = `失敗：${errorText}`;
+      return;
+    }
+
+    const newImages = payload?.images || [];
+    studioImages = [...newImages, ...studioImages].slice(0, 16);
+    renderImageGallery(elImgGallery, studioImages, true);
+    elImgStatusText.textContent = `完成！已生成 ${newImages.length} 張圖片並存檔`;
+  } catch (err) {
+    elImgStatusText.textContent = `發生錯誤：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    isGeneratingImage = false;
+    elBtnImgRun.disabled = false;
+    elBtnImgRun.textContent = refImages.length > 0 ? "依參考圖改圖" : "生成圖片";
   }
 }
 
@@ -985,6 +1320,7 @@ function applyPayload(payload: StructuredPayload | undefined): void {
   if (payload.mode === "compare") {
     isInlineCompareMode = true;
     elViewTabs.classList.add("hidden");
+    elImagePanel.classList.add("hidden");
     elMonitorPanel.classList.add("hidden");
     elPlaygroundPanel.classList.add("hidden");
     elBtnRefresh.classList.add("hidden");
@@ -998,16 +1334,38 @@ function applyPayload(payload: StructuredPayload | undefined): void {
     return;
   }
 
+  if (payload.mode === "image") {
+    isInlineCompareMode = true;
+    elViewTabs.classList.add("hidden");
+    elImagePanel.classList.add("hidden");
+    elMonitorPanel.classList.add("hidden");
+    elPlaygroundPanel.classList.add("hidden");
+    elBtnRefresh.classList.add("hidden");
+    elBtnToggleCatalog.classList.add("hidden");
+    elInlineBanner.classList.remove("hidden");
+    elResults.classList.remove("hidden");
+    elInlinePrompt.textContent = payload.prompt || "";
+    const imgs = payload.images || [];
+    const label = payload.action === "edit" ? "改圖" : "生圖";
+    elModelCount.textContent = `${label} · ${imgs.length} 張`;
+    renderImageGallery(elResults, imgs, false);
+    return;
+  }
+
   isInlineCompareMode = false;
   elViewTabs.classList.remove("hidden");
   elBtnRefresh.classList.remove("hidden");
   elInlineBanner.classList.add("hidden");
   elPlaygroundPanel.classList.toggle("hidden", activeTab !== "playground");
   elResults.classList.toggle("hidden", activeTab !== "playground");
+  elImagePanel.classList.toggle("hidden", activeTab !== "image");
   elMonitorPanel.classList.toggle("hidden", activeTab !== "monitor");
 
   if (payload.default_protocol === "anthropic" || payload.default_protocol === "openai") {
     defaultProtocol = payload.default_protocol;
+  }
+  if (payload.default_image_model) {
+    defaultImageModel = payload.default_image_model;
   }
 
   if (payload.preferences) {
@@ -1045,6 +1403,14 @@ function applyPayload(payload: StructuredPayload | undefined): void {
     }
     renderModelPicker();
     renderSelectedRows();
+    populateImageModels();
+  }
+
+  if (Array.isArray(payload.recent_images) && payload.recent_images.length > 0 && studioImages.length === 0) {
+    studioImages = payload.recent_images;
+    if (activeTab === "image") {
+      renderImageGallery(elImgGallery, studioImages, true);
+    }
   }
 
   if (Array.isArray(payload.jobs)) {
@@ -1229,8 +1595,42 @@ elBtnRefreshJobs.addEventListener("click", () => {
 
 elViewTabs.addEventListener("click", (event) => {
   const btn = (event.target as HTMLElement).closest<HTMLButtonElement>(".view-tab");
-  const tab = btn?.dataset.tab as "playground" | "monitor" | undefined;
+  const tab = btn?.dataset.tab as "playground" | "image" | "monitor" | undefined;
   if (tab) setActiveTab(tab);
+});
+
+elImgRefInput.addEventListener("change", () => {
+  const files = elImgRefInput.files;
+  if (!files || files.length === 0) return;
+  for (const file of Array.from(files)) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string") return;
+      refImages = [
+        ...refImages,
+        {
+          key: `file:${file.name}:${Date.now()}:${Math.random()}`,
+          name: file.name,
+          previewUrl: reader.result,
+          dataUrl: reader.result,
+        },
+      ];
+      renderRefImages();
+    };
+    reader.readAsDataURL(file);
+  }
+  elImgRefInput.value = "";
+});
+
+elBtnImgRun.addEventListener("click", () => {
+  void runImageGeneration();
+});
+
+elImgPromptInput.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    void runImageGeneration();
+  }
 });
 
 elBtnRun.addEventListener("click", () => {

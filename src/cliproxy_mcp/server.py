@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import mimetypes
 import os
 import time
+import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +21,7 @@ from cliproxy_mcp.client import (
     CLIProxyClient,
     CLIProxyConfig,
     CLIProxyError,
+    ImageGenerationResponse,
     ModelInfo,
     ModelResponse,
 )
@@ -46,9 +51,149 @@ APP_ONLY_META: dict[str, Any] = {
 
 ReasoningEffort = Literal["off", "low", "medium", "high", "xhigh"]
 ExploreEffort = Literal["auto", "off", "low", "medium", "high", "xhigh"]
+ImageSize = Literal["auto", "1024x1024", "1536x1024", "1024x1536"]
+ImageQuality = Literal["auto", "low", "medium", "high"]
+ImageBackground = Literal["auto", "transparent", "opaque"]
+ImageFormat = Literal["png", "jpeg", "webp"]
+
+MAX_REGISTERED_IMAGES = 50
 
 mcp = MCPServer("cliproxy")
 _review_jobs = ReviewJobManager()
+_generated_images: dict[str, dict[str, Any]] = {}
+
+
+def _default_image_dir() -> Path:
+    override = os.environ.get("CLIPROXY_IMAGE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path.home() / ".gemini" / "config" / "cliproxy_images"
+
+
+def _ext_for_mime(mime_type: str, fallback_format: str = "png") -> str:
+    lower = mime_type.lower()
+    if "jpeg" in lower or "jpg" in lower:
+        return ".jpg"
+    if "webp" in lower:
+        return ".webp"
+    if "png" in lower:
+        return ".png"
+    fmt = fallback_format.strip().lower().lstrip(".")
+    return ".jpg" if fmt in {"jpg", "jpeg"} else f".{fmt or 'png'}"
+
+
+def _save_and_register_images(
+    resp: ImageGenerationResponse,
+    *,
+    prompt: str,
+    output_path: str | None = None,
+    elapsed: float = 0.0,
+) -> list[dict[str, Any]]:
+    saved_items: list[dict[str, Any]] = []
+    total = len(resp.images)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    for idx, img in enumerate(resp.images, start=1):
+        ext = _ext_for_mime(img.mime_type, resp.output_format)
+        image_id = uuid.uuid4().hex[:10]
+
+        if output_path and output_path.strip():
+            raw_target = Path(output_path.strip()).expanduser()
+            if raw_target.is_dir() or output_path.strip().endswith(("/", "\\")):
+                target = raw_target / f"{timestamp}_{image_id}{ext}"
+            else:
+                if not raw_target.suffix:
+                    raw_target = raw_target.with_suffix(ext)
+                if total > 1:
+                    target = raw_target.with_name(f"{raw_target.stem}_{idx}{raw_target.suffix}")
+                else:
+                    target = raw_target
+        else:
+            suffix = f"_{idx}" if total > 1 else ""
+            target = _default_image_dir() / f"{timestamp}_{image_id}{suffix}{ext}"
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(img.data)
+        resolved = target.resolve()
+
+        record = {
+            "image_id": image_id,
+            "path": str(resolved),
+            "mime_type": img.mime_type,
+            "bytes": len(img.data),
+            "model": resp.model,
+            "size": resp.size,
+            "quality": resp.quality,
+            "background": resp.background,
+            "elapsed": round(elapsed, 2),
+            "prompt": prompt,
+            "revised_prompt": img.revised_prompt,
+        }
+        _generated_images[image_id] = record
+        while len(_generated_images) > MAX_REGISTERED_IMAGES:
+            oldest_key = next(iter(_generated_images))
+            _generated_images.pop(oldest_key, None)
+
+        saved_items.append(record)
+
+    return saved_items
+
+
+def _format_image_summary(
+    saved_items: list[dict[str, Any]],
+    *,
+    action: str,
+    model: str,
+    elapsed: float,
+) -> str:
+    lines = [
+        f"[{action} | Model: {model} | Count: {len(saved_items)} | Elapsed: {elapsed:.1f}s]",
+        "",
+    ]
+    for idx, item in enumerate(saved_items, start=1):
+        size_kb = item["bytes"] / 1024
+        meta_bits = [f"{size_kb:.1f} KiB"]
+        if item.get("size"):
+            meta_bits.append(str(item["size"]))
+        if item.get("quality"):
+            meta_bits.append(f"quality={item['quality']}")
+        lines.append(f"{idx}. Saved to: `{item['path']}` ({', '.join(meta_bits)})")
+        if item.get("revised_prompt"):
+            lines.append(f"   Revised prompt: {item['revised_prompt']}")
+    return "\n".join(lines)
+
+
+def _load_reference_files(image_paths: list[str]) -> list[tuple[str, bytes, str]]:
+    if not image_paths:
+        raise CLIProxyError("image_paths cannot be empty.")
+    loaded: list[tuple[str, bytes, str]] = []
+    for raw_path in image_paths:
+        p = Path(raw_path).expanduser().resolve()
+        if not p.is_file():
+            raise CLIProxyError(f"Reference image not found: {raw_path}")
+        guessed, _ = mimetypes.guess_type(p.name)
+        mime = guessed if (guessed and guessed.startswith("image/")) else "image/png"
+        loaded.append((p.name, p.read_bytes(), mime))
+    return loaded
+
+
+def _decode_data_url_image(name: str, data_url: str) -> tuple[str, bytes, str]:
+    raw = data_url.strip()
+    mime = "image/png"
+    b64_part = raw
+    if raw.startswith("data:"):
+        header, sep, body = raw.partition(",")
+        if not sep:
+            raise CLIProxyError(f"Invalid data URL for reference image {name!r}.")
+        b64_part = body
+        meta = header[5:].split(";")[0].strip().lower()
+        if meta.startswith("image/"):
+            mime = meta
+    try:
+        img_bytes = base64.b64decode(b64_part)
+    except Exception as exc:
+        raise CLIProxyError(f"Invalid base64 image payload for {name!r}: {exc}") from exc
+    return (name or "reference.png", img_bytes, mime)
 
 
 def _get_client() -> CLIProxyClient:
@@ -200,6 +345,7 @@ def _format_comparison_markdown(results: list[dict[str, Any]]) -> str:
 async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
     prefs = _get_prefs_store().load()
     jobs = [j.to_summary_dict() for j in _review_jobs.list_jobs()]
+    recent_images = list(reversed(list(_generated_images.values())))[:12]
     try:
         config = CLIProxyConfig.from_env()
         client = CLIProxyClient(config)
@@ -208,9 +354,11 @@ async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
             "mode": "playground",
             "models": [m.to_dict() for m in model_infos],
             "default_model": config.default_model,
+            "default_image_model": config.default_image_model,
             "default_protocol": config.default_protocol,
             "preferences": prefs.to_dict(),
             "jobs": jobs,
+            "recent_images": recent_images,
             "prompt": prompt,
             "error": None,
         }
@@ -219,9 +367,11 @@ async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
             "mode": "playground",
             "models": [],
             "default_model": os.environ.get("CLIPROXY_DEFAULT_MODEL", "").strip(),
+            "default_image_model": os.environ.get("CLIPROXY_DEFAULT_IMAGE_MODEL", "gpt-image-2.6").strip(),
             "default_protocol": os.environ.get("CLIPROXY_PROTOCOL", "openai").strip(),
             "preferences": prefs.to_dict(),
             "jobs": jobs,
+            "recent_images": recent_images,
             "prompt": prompt,
             "error": str(exc),
         }
@@ -862,6 +1012,249 @@ async def app_cancel_job(job_id: str) -> CallToolResult:
     """App-only tool: cancel a running background review job from the Live Monitor UI."""
     _review_jobs.cancel(job_id)
     payload = {"jobs": [j.to_summary_dict() for j in _review_jobs.list_jobs()]}
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(title="Generate Image (CLIProxy)", meta=INLINE_META)
+async def generate_image(
+    prompt: str,
+    model: str | None = None,
+    size: ImageSize = "auto",
+    quality: ImageQuality = "medium",
+    background: ImageBackground = "auto",
+    output_format: ImageFormat = "png",
+    n: int = 1,
+    output_path: str | None = None,
+) -> CallToolResult:
+    """Generate image(s) using an image model on your CLIProxy (e.g. `gpt-image-2.6`) and save to disk.
+
+    Args:
+        prompt: Detailed description of the image to generate.
+        model: Image model ID (e.g. "gpt-image-2.6", "gpt-image-2.6-flare"). Defaults to CLIPROXY_DEFAULT_IMAGE_MODEL or "gpt-image-2.6".
+        size: Output dimensions ("auto", "1024x1024", "1536x1024", "1024x1536").
+        quality: Generation quality ("auto", "low", "medium", "high").
+        background: Background mode ("auto", "transparent", "opaque"). Use "transparent" with png/webp for icons/stickers.
+        output_format: Output file format ("png", "jpeg", "webp").
+        n: Number of images to generate (1-4, default: 1).
+        output_path: Optional file path or directory to save the generated image(s). Defaults to `~/.gemini/config/cliproxy_images/`.
+    """
+    client = _get_client()
+    start = time.perf_counter()
+    resp = await client.generate_image(
+        prompt,
+        model=model,
+        size=size,
+        quality=quality,
+        background=background,
+        output_format=output_format,
+        n=n,
+    )
+    elapsed = time.perf_counter() - start
+    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    summary = _format_image_summary(saved_items, action="Generated Image", model=resp.model, elapsed=elapsed)
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary)],
+        structured_content={
+            "mode": "image",
+            "action": "generate",
+            "prompt": prompt,
+            "model": resp.model,
+            "elapsed": round(elapsed, 2),
+            "images": saved_items,
+        },
+    )
+
+
+@mcp.tool(title="Edit Image with References (CLIProxy)", meta=INLINE_META)
+async def edit_image(
+    prompt: str,
+    image_paths: list[str],
+    mask_path: str | None = None,
+    model: str | None = None,
+    size: ImageSize = "auto",
+    quality: ImageQuality = "medium",
+    background: ImageBackground = "auto",
+    output_format: ImageFormat = "png",
+    input_fidelity: Literal["low", "high"] | None = None,
+    n: int = 1,
+    output_path: str | None = None,
+) -> CallToolResult:
+    """Edit or restyle local reference image(s) using a CLIProxy image model (e.g. `gpt-image-2.6`).
+
+    Pass one or more local image paths as visual references (for example, changing backgrounds,
+    combining assets, restyling UI mockups, or editing a character while keeping identity).
+
+    Args:
+        prompt: Instructions describing how to transform or combine the reference image(s).
+        image_paths: One or more local file paths to reference images (PNG/JPEG/WebP).
+        mask_path: Optional path to a PNG mask with transparent areas indicating regions to edit.
+        model: Image model ID (e.g. "gpt-image-2.6"). Defaults to CLIPROXY_DEFAULT_IMAGE_MODEL or "gpt-image-2.6".
+        size: Output dimensions ("auto", "1024x1024", "1536x1024", "1024x1536").
+        quality: Output quality ("auto", "low", "medium", "high").
+        background: Background mode ("auto", "transparent", "opaque").
+        output_format: Output file format ("png", "jpeg", "webp").
+        input_fidelity: Optional fidelity to reference details ("low" or "high").
+        n: Number of variations to generate (1-4, default: 1).
+        output_path: Optional file path or directory to save the edited image(s).
+    """
+    references = _load_reference_files(image_paths)
+    mask_tuple: tuple[str, bytes, str] | None = None
+    if mask_path and mask_path.strip():
+        mask_tuple = _load_reference_files([mask_path])[0]
+
+    client = _get_client()
+    start = time.perf_counter()
+    resp = await client.edit_image(
+        prompt,
+        references,
+        mask=mask_tuple,
+        model=model,
+        size=size,
+        quality=quality,
+        background=background,
+        output_format=output_format,
+        input_fidelity=input_fidelity,
+        n=n,
+    )
+    elapsed = time.perf_counter() - start
+    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    summary = _format_image_summary(saved_items, action="Edited Image", model=resp.model, elapsed=elapsed)
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary)],
+        structured_content={
+            "mode": "image",
+            "action": "edit",
+            "prompt": prompt,
+            "model": resp.model,
+            "elapsed": round(elapsed, 2),
+            "images": saved_items,
+        },
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_generate_image(
+    prompt: str,
+    model: str | None = None,
+    size: ImageSize = "auto",
+    quality: ImageQuality = "medium",
+    background: ImageBackground = "auto",
+    output_format: ImageFormat = "png",
+    n: int = 1,
+    output_path: str | None = None,
+) -> CallToolResult:
+    """App-only tool: generate image(s) from the Image Studio tab."""
+    client = _get_client()
+    start = time.perf_counter()
+    resp = await client.generate_image(
+        prompt,
+        model=model,
+        size=size,
+        quality=quality,
+        background=background,
+        output_format=output_format,
+        n=n,
+    )
+    elapsed = time.perf_counter() - start
+    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    payload = {
+        "mode": "image",
+        "action": "generate",
+        "prompt": prompt,
+        "model": resp.model,
+        "elapsed": round(elapsed, 2),
+        "images": saved_items,
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_edit_image(
+    prompt: str,
+    reference_data_urls: list[dict[str, str]] | None = None,
+    reference_image_ids: list[str] | None = None,
+    model: str | None = None,
+    size: ImageSize = "auto",
+    quality: ImageQuality = "medium",
+    background: ImageBackground = "auto",
+    output_format: ImageFormat = "png",
+    input_fidelity: Literal["low", "high"] | None = None,
+    n: int = 1,
+    output_path: str | None = None,
+) -> CallToolResult:
+    """App-only tool: edit image(s) using uploaded data URLs and/or previously generated image IDs."""
+    references: list[tuple[str, bytes, str]] = []
+    for img_id in reference_image_ids or []:
+        rec = _generated_images.get(img_id)
+        if rec is None:
+            raise CLIProxyError(f"Generated image ID not found in session: {img_id!r}")
+        p = Path(rec["path"])
+        if not p.is_file():
+            raise CLIProxyError(f"Generated image file no longer exists on disk: {p}")
+        references.append((p.name, p.read_bytes(), str(rec["mime_type"])))
+
+    for item in reference_data_urls or []:
+        references.append(
+            _decode_data_url_image(
+                str(item.get("name") or "reference.png"),
+                str(item.get("data_url") or ""),
+            )
+        )
+
+    if not references:
+        raise CLIProxyError("Please attach at least one reference image.")
+
+    client = _get_client()
+    start = time.perf_counter()
+    resp = await client.edit_image(
+        prompt,
+        references,
+        model=model,
+        size=size,
+        quality=quality,
+        background=background,
+        output_format=output_format,
+        input_fidelity=input_fidelity,
+        n=n,
+    )
+    elapsed = time.perf_counter() - start
+    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    payload = {
+        "mode": "image",
+        "action": "edit",
+        "prompt": prompt,
+        "model": resp.model,
+        "elapsed": round(elapsed, 2),
+        "images": saved_items,
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_read_image(image_id: str) -> CallToolResult:
+    """App-only tool: return a base64 data URL preview for an image generated by this server."""
+    rec = _generated_images.get(image_id.strip())
+    if rec is None:
+        raise CLIProxyError(f"Image not found in session registry: {image_id!r}")
+    p = Path(rec["path"])
+    if not p.is_file():
+        raise CLIProxyError(f"Image file missing on disk: {p}")
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    payload = {
+        "image_id": image_id,
+        "path": str(p),
+        "mime_type": rec["mime_type"],
+        "data_url": f"data:{rec['mime_type']};base64,{b64}",
+    }
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
         structured_content=payload,

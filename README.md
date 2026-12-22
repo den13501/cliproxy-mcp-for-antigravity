@@ -12,7 +12,10 @@
 - `start_review_code(...)` + `get_review_result(job_id, wait_seconds=90, cancel=False)`：**背景長時深度審查模式（徹底突破 3 分鐘逾時上限）**。適合超大型專案（如大型 C++ 庫）或全程 `high` / `xhigh` 搭配 8 輪以上深度巡檢，背景執行並分段回報進度與最終報告。
 - `chat_with_model(messages, ...)`：向指定模型發送多輪對話。
 - `compare_models(prompt, models, ...)`：平行同時詢問多個模型，並在對話中渲染互動式並排對照卡片。
+- `generate_image(prompt, model?, size?, quality?, background?, output_format?, n?, output_path?)`：**文字生圖**（支援 `gpt-image-2.6` 等模型），支援透明去背與自訂存檔路徑，並在對話中內嵌圖片預覽卡片。
+- `edit_image(prompt, image_paths, mask_path?, model?, size?, quality?, background?, output_format?, input_fidelity?, n?, output_path?)`：**參考圖改圖／風格轉換**。可傳入 1 張或多張本機參考圖（及選配遮罩），讓模型依參考圖改背景、融合素材或維持風格再創作。
 - `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，出現在 Antigravity 的**右側面板 `+` 選單**中：
+  - **生圖分頁（Image Studio）**：直接挑選生圖模型、尺寸／畫質／透明去背，支援上傳多張參考圖改圖，也支援一鍵將剛生成的圖片設為參考圖連續迭代！
   - **即時監控分頁（Live Monitor）**：當主對話執行 `review_code` 或 `start_review_code` 時，即時顯示任務進度、目前階段（蒐證查檔中 / 深度審查中）、查閱過的檔案軌跡、**SSE 即時串流思考過程與輸出片段**，並支援一鍵中止背景任務
   - **Playground 分頁**：支援星號釘選常用模型、摺疊全部清單、搜尋與分類篩選
   - **每個已選模型各自獨立設定協定（`openai` / `anthropic`）與思考強度（`off / low / medium / high / xhigh`，預設 `medium`）**，自動記憶於本機 `~/.gemini/config/cliproxy_prefs.json`
@@ -25,7 +28,9 @@
 | :--- | :---: | :--- | :--- |
 | `CLIPROXY_BASE_URL` | ✅ | - | CLIProxy 位址（結尾有沒有 `/v1` 都會自動正規化，例如 `http://localhost:8317/v1`） |
 | `CLIPROXY_API_KEY` | ❌ | `""` | API Key / Bearer Token（若本機免驗證可留空） |
-| `CLIPROXY_DEFAULT_MODEL` | ❌ | `""` | 未指定 `model` 時的預設模型（例如 `gpt-6.3-astra`） |
+| `CLIPROXY_DEFAULT_MODEL` | ❌ | `""` | 未指定 `model` 時的預設文字模型（例如 `gpt-6.3-astra`） |
+| `CLIPROXY_DEFAULT_IMAGE_MODEL` | ❌ | `gpt-image-2.6` | 未指定 `model` 時的預設生圖模型 |
+| `CLIPROXY_IMAGE_DIR` | ❌ | `~/.gemini/config/cliproxy_images` | 未指定 `output_path` 時的預設圖片存檔資料夾 |
 | `CLIPROXY_PROTOCOL` | ❌ | `openai` | 預設協定：`openai` 或 `anthropic`（單次呼叫時仍可用 `protocol` 參數覆蓋） |
 | `CLIPROXY_TIMEOUT` | ❌ | `180` | 請求逾時秒數（推理模型建議設 180 秒以上） |
 | `CLIPROXY_STREAM` | ❌ | `true` | 是否啟用 SSE 串流接收審查思考過程與輸出（設為 `false` 可切回非串流模式） |

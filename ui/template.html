@@ -23,11 +23,89 @@
 
     <nav id="view-tabs" class="view-tabs">
       <button id="tab-playground" class="view-tab active" data-tab="playground" type="button">Playground</button>
+      <button id="tab-image" class="view-tab" data-tab="image" type="button">生圖</button>
       <button id="tab-monitor" class="view-tab" data-tab="monitor" type="button">
         <span>即時監控</span>
         <span id="monitor-badge" class="monitor-badge hidden">0</span>
       </button>
     </nav>
+
+    <section id="image-panel" class="image-panel hidden">
+      <div class="image-controls-grid">
+        <label class="img-field">
+          <span>生圖模型</span>
+          <select id="img-model-select" class="select select-compact"></select>
+        </label>
+        <label class="img-field">
+          <span>尺寸</span>
+          <select id="img-size-select" class="select select-compact">
+            <option value="auto" selected>auto</option>
+            <option value="1024x1024">1024×1024 (方圖)</option>
+            <option value="1536x1024">1536×1024 (橫圖)</option>
+            <option value="1024x1536">1024×1536 (直圖)</option>
+          </select>
+        </label>
+        <label class="img-field">
+          <span>畫質</span>
+          <select id="img-quality-select" class="select select-compact">
+            <option value="low">low</option>
+            <option value="medium" selected>medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+        <label class="img-field">
+          <span>背景</span>
+          <select id="img-bg-select" class="select select-compact">
+            <option value="auto" selected>auto</option>
+            <option value="transparent">透明去背</option>
+            <option value="opaque">不透明</option>
+          </select>
+        </label>
+        <label class="img-field">
+          <span>格式</span>
+          <select id="img-format-select" class="select select-compact">
+            <option value="png" selected>png</option>
+            <option value="webp">webp</option>
+            <option value="jpeg">jpeg</option>
+          </select>
+        </label>
+        <label class="img-field">
+          <span>張數</span>
+          <select id="img-n-select" class="select select-compact">
+            <option value="1" selected>1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="ref-box">
+        <div class="ref-header">
+          <span class="section-label">參考圖（選填：附圖即切換為改圖／風格轉換模式）</span>
+          <label class="btn btn-ghost ref-upload-btn">
+            + 上傳參考圖
+            <input id="img-ref-input" type="file" accept="image/png,image/jpeg,image/webp" multiple class="hidden" />
+          </label>
+        </div>
+        <div id="img-ref-list" class="ref-list hidden"></div>
+      </div>
+
+      <details class="system-details">
+        <summary>自訂存檔路徑（選填，預設存於 ~/.gemini/config/cliproxy_images/）</summary>
+        <input id="img-output-path" class="input" type="text" placeholder="例如 D:/my-project/assets/hero.png" style="width:100%;margin-top:6px;" />
+      </details>
+
+      <div class="composer">
+        <textarea id="img-prompt-input" class="textarea" rows="3" placeholder="描述想生成的畫面，或說明要如何修改上方參考圖...（Ctrl + Enter 送出）"></textarea>
+        <div class="composer-footer">
+          <span id="img-status-text" class="status-text">就緒（文字生圖模式）</span>
+          <button id="btn-img-run" class="btn btn-primary" type="button">生成圖片</button>
+        </div>
+      </div>
+
+      <div id="img-gallery" class="img-gallery"></div>
+    </section>
 
     <section id="monitor-panel" class="monitor-panel hidden">
       <div class="monitor-toolbar">
