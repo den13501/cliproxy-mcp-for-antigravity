@@ -4,7 +4,7 @@
 
 | 驗證項目 | Antigravity | Cline 4.1.30 |
 |---|---|---|
-| 初始化、工具清單、模型篩選 | 待重測 | 待測 |
+| 初始化、工具清單、模型篩選 | 待重測 | 通過（本機模擬上游） |
 | 文字生圖及本機存檔 | 曾成功，待同版重測 | 待測 |
 | 參考圖、遮罩與拒絕覆寫 | 待測 | 待測 |
 | 對話、比較與唯讀審查 | 待測 | 待測 |
@@ -26,5 +26,5 @@
 ## 2026-12-22：Windows x64／Cline 本機模擬
 
 - 基準 `c7d1b2f`（Server 與 `d03e40a` 相同）；VS Code Portable 1.151.1、Cline 4.1.30、Python 3.14.10、uv 0.14.0、MCP SDK 2.4.0。離線 pytest：39 項通過。
-- Cline 透過 Portable 設定啟動本機 stdio 測試代理，代理以 `uv run --offline --frozen --extra dev` 啟動 `cliproxy-mcp`。觀察到 `initialize`、`notifications/initialized`、`tools/list`、`resources/list`；代理轉送了包含 19 個工具的回應。尚未確認 UI 顯示數量或 App 渲染。
-- 獨立測試程序透過同一代理呼叫 `list_models(filter="gpt-image")`，本機模擬回傳 `gpt-image-mock`，其他工具呼叫由代理拒絕。這不是 Server 的 Profile 功能。Cline 內呼叫、真實上游、生圖與 Antigravity 同版重測仍待驗證。
+- Cline 透過 Portable 設定啟動本機 stdio 測試代理，代理以 `uv run --offline --frozen --extra dev` 啟動 `cliproxy-mcp`。觀察到 `initialize`、`notifications/initialized`、`tools/list`、`resources/list`。使用者截圖確認 UI 顯示 19 個工具、1 個資源、0 個提示。頁面另顯示 `fetch failed`，來源未明。
+- 獨立測試程序及 Cline 對話均成功呼叫 `list_models(filter="gpt-image")`，回傳 `gpt-image-mock`；代理日誌確認本機請求。其他工具呼叫由代理拒絕，並非 Server 的 Profile 功能。App 渲染、真實上游、生圖與 Antigravity 同版重測仍待驗證。
