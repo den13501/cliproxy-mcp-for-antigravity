@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import math
 import mimetypes
 import os
 import time
@@ -11,8 +13,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
+
+MAX_DOWNLOAD_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MiB cap for image payloads
 
 ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {
     "low": 2048,
@@ -69,6 +74,10 @@ class CLIProxyConfig:
             timeout = float(timeout_raw)
         except ValueError as exc:
             raise CLIProxyError(f"Invalid CLIPROXY_TIMEOUT value: {timeout_raw!r}") from exc
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise CLIProxyError(
+                f"CLIPROXY_TIMEOUT must be a finite positive number, got: {timeout_raw!r}"
+            )
 
         protocol = os.environ.get("CLIPROXY_PROTOCOL", "openai").strip().lower()
         if protocol not in {"openai", "anthropic"}:
@@ -1090,7 +1099,7 @@ class CLIProxyClient:
                         parsed_args = {}
 
                     tool_trace.append(self._summarize_tool_call(name, parsed_args))
-                    result_text = tool_executor(name, parsed_args)
+                    result_text = await asyncio.to_thread(tool_executor, name, parsed_args)
                     messages.append(
                         {
                             "role": "tool",
@@ -1278,7 +1287,7 @@ class CLIProxyClient:
                     raw_input = tu.get("input")
                     parsed_args = raw_input if isinstance(raw_input, dict) else {}
                     tool_trace.append(self._summarize_tool_call(name, parsed_args))
-                    result_text = tool_executor(name, parsed_args)
+                    result_text = await asyncio.to_thread(tool_executor, name, parsed_args)
                     tool_result_blocks.append(
                         {
                             "type": "tool_result",
@@ -1535,6 +1544,70 @@ class CLIProxyClient:
             data = resp.json()
             return await self._parse_image_response(client, data, fallback_model=target_model, default_format=fmt)
 
+    @staticmethod
+    def _detect_magic_image_mime(data: bytes) -> str | None:
+        if len(data) < 12:
+            return None
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        return None
+
+    def _validate_image_download_url(self, url: str) -> None:
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise CLIProxyError(f"Refusing untrusted image download URL: {url!r}")
+
+        target_host = parsed.hostname.lower()
+        proxy_host = (urlparse(self.config.base_url).hostname or "").lower()
+        allowed_hosts = {proxy_host} if proxy_host else set()
+
+        extra_raw = os.environ.get("CLIPROXY_ALLOWED_IMAGE_HOSTS", "").strip()
+        for entry in extra_raw.split(","):
+            host = entry.strip().lower()
+            if host:
+                allowed_hosts.add(host)
+
+        if target_host not in allowed_hosts:
+            raise CLIProxyError(
+                f"Refusing to download image from untrusted host {target_host!r}. "
+                "Add the host to CLIPROXY_ALLOWED_IMAGE_HOSTS if you trust it."
+            )
+
+    async def _download_trusted_image(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+    ) -> tuple[bytes, str]:
+        self._validate_image_download_url(url)
+        async with client.stream("GET", url, follow_redirects=False) as dl:
+            if 300 <= dl.status_code < 400:
+                raise CLIProxyError(
+                    f"Refusing redirect ({dl.status_code}) while downloading upstream image URL."
+                )
+            if not dl.is_success:
+                body = (await dl.aread()).decode("utf-8", errors="replace").strip()[:500]
+                raise CLIProxyError(f"Image download HTTP {dl.status_code}: {body}")
+
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in dl.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_IMAGE_BYTES:
+                    raise CLIProxyError(
+                        f"Downloaded image exceeds {MAX_DOWNLOAD_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+                    )
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+
+        detected = self._detect_magic_image_mime(raw_bytes)
+        if detected is None:
+            raise CLIProxyError("Downloaded upstream URL did not return a valid PNG, JPEG, or WebP image.")
+        return raw_bytes, detected
+
     async def _parse_image_response(
         self,
         client: httpx.AsyncClient,
@@ -1551,6 +1624,7 @@ class CLIProxyClient:
         if resolved_format == "jpg":
             resolved_format = "jpeg"
         default_mime = self._format_to_mime(resolved_format)
+        max_b64_len = int(MAX_DOWNLOAD_IMAGE_BYTES * 4 / 3) + 128
 
         images: list[GeneratedImage] = []
         for item in raw_items:
@@ -1560,14 +1634,17 @@ class CLIProxyClient:
             url = item.get("url")
             mime = default_mime
             if isinstance(b64, str) and b64.strip():
+                if len(b64) > max_b64_len:
+                    raise CLIProxyError(
+                        f"Generated image base64 exceeds {MAX_DOWNLOAD_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+                    )
                 raw_bytes = base64.b64decode(b64)
+                detected = self._detect_magic_image_mime(raw_bytes)
+                if detected is None:
+                    raise CLIProxyError("Image API returned non-image b64_json payload.")
+                mime = detected
             elif isinstance(url, str) and url.strip():
-                dl = await client.get(url)
-                self._raise_for_status(dl)
-                raw_bytes = dl.content
-                dl_ctype = dl.headers.get("content-type", "").split(";")[0].strip().lower()
-                if dl_ctype.startswith("image/"):
-                    mime = dl_ctype
+                raw_bytes, mime = await self._download_trusted_image(client, url.strip())
             else:
                 continue
 

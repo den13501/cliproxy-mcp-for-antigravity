@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,42 +29,62 @@ def infer_default_protocol(model_id: str, fallback: str = "openai") -> str:
 
 
 @dataclass
-class ModelPreference:
-    """Per-model protocol and reasoning defaults."""
-
-    protocol: str
-    reasoning_effort: str = "medium"
-    max_tokens: int | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
-            "protocol": self.protocol,
-            "reasoning_effort": self.reasoning_effort,
-        }
-        if self.max_tokens is not None:
-            data["max_tokens"] = self.max_tokens
-        return data
-
-
-@dataclass
 class Preferences:
     """Saved preferences shared between the Playground UI and MCP tools."""
 
     pinned_models: list[str] = field(default_factory=list)
     model_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    @classmethod
+    def from_dict(cls, raw: Any) -> Preferences:
+        """Validate and sanitize raw dict data into a safe Preferences instance."""
+        if not isinstance(raw, dict):
+            return cls()
+
+        pinned_raw = raw.get("pinned_models")
+        pinned: list[str] = []
+        seen_pinned: set[str] = set()
+        if isinstance(pinned_raw, list):
+            for item in pinned_raw:
+                if isinstance(item, str):
+                    cleaned_id = item.strip()
+                    if cleaned_id and cleaned_id not in seen_pinned:
+                        seen_pinned.add(cleaned_id)
+                        pinned.append(cleaned_id)
+
+        settings_raw = raw.get("model_settings")
+        settings: dict[str, dict[str, Any]] = {}
+        if isinstance(settings_raw, dict):
+            for model_id, cfg in settings_raw.items():
+                if not isinstance(model_id, str) or not model_id.strip() or not isinstance(cfg, dict):
+                    continue
+                cleaned_cfg: dict[str, Any] = {}
+                proto = cfg.get("protocol")
+                if isinstance(proto, str) and proto in VALID_PROTOCOLS:
+                    cleaned_cfg["protocol"] = proto
+                effort = cfg.get("reasoning_effort")
+                if isinstance(effort, str) and effort in VALID_EFFORTS:
+                    cleaned_cfg["reasoning_effort"] = effort
+                mt = cfg.get("max_tokens")
+                if isinstance(mt, int) and not isinstance(mt, bool) and mt > 0:
+                    cleaned_cfg["max_tokens"] = mt
+                if cleaned_cfg:
+                    settings[model_id.strip()] = cleaned_cfg
+
+        return cls(pinned_models=pinned, model_settings=settings)
+
     def get_model_setting(self, model_id: str, fallback_protocol: str = "openai") -> dict[str, Any]:
         saved = self.model_settings.get(model_id, {})
         protocol = saved.get("protocol")
-        if protocol not in VALID_PROTOCOLS:
+        if not isinstance(protocol, str) or protocol not in VALID_PROTOCOLS:
             protocol = infer_default_protocol(model_id, fallback=fallback_protocol)
 
         effort = saved.get("reasoning_effort")
-        if effort not in VALID_EFFORTS:
+        if not isinstance(effort, str) or effort not in VALID_EFFORTS:
             effort = "medium"
 
         max_tokens = saved.get("max_tokens")
-        if not isinstance(max_tokens, int) or max_tokens <= 0:
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
             max_tokens = None
 
         return {
@@ -74,13 +95,13 @@ class Preferences:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "pinned_models": self.pinned_models,
-            "model_settings": self.model_settings,
+            "pinned_models": list(self.pinned_models),
+            "model_settings": {k: dict(v) for k, v in self.model_settings.items()},
         }
 
 
 class PreferencesStore:
-    """JSON file store for CLIProxy preferences."""
+    """Atomic JSON file store for CLIProxy preferences."""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or default_prefs_path()
@@ -92,35 +113,29 @@ class PreferencesStore:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return Preferences()
-        if not isinstance(raw, dict):
-            return Preferences()
-
-        pinned_raw = raw.get("pinned_models", [])
-        pinned = [str(m) for m in pinned_raw if isinstance(m, str) and m.strip()]
-
-        settings_raw = raw.get("model_settings", {})
-        settings: dict[str, dict[str, Any]] = {}
-        if isinstance(settings_raw, dict):
-            for model_id, cfg in settings_raw.items():
-                if not isinstance(model_id, str) or not isinstance(cfg, dict):
-                    continue
-                cleaned: dict[str, Any] = {}
-                if cfg.get("protocol") in VALID_PROTOCOLS:
-                    cleaned["protocol"] = cfg["protocol"]
-                if cfg.get("reasoning_effort") in VALID_EFFORTS:
-                    cleaned["reasoning_effort"] = cfg["reasoning_effort"]
-                mt = cfg.get("max_tokens")
-                if isinstance(mt, int) and mt > 0:
-                    cleaned["max_tokens"] = mt
-                if cleaned:
-                    settings[model_id] = cleaned
-
-        return Preferences(pinned_models=pinned, model_settings=settings)
+        return Preferences.from_dict(raw)
 
     def save(self, prefs: Preferences) -> Preferences:
+        sanitized = Preferences.from_dict(prefs.to_dict())
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(prefs.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        payload = json.dumps(sanitized.to_dict(), ensure_ascii=False, indent=2) + "\n"
+
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent),
+            prefix=f".{self.path.stem}.",
+            suffix=".tmp",
         )
-        return prefs
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return sanitized

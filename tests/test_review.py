@@ -524,6 +524,7 @@ async def test_review_code_tool_registered() -> None:
         "start_review_code",
         "get_review_result",
         "app_list_jobs",
+        "app_get_job",
         "app_cancel_job",
     } <= set(tools)
     assert "workspace_dir" in tools["review_code"].input_schema["required"]

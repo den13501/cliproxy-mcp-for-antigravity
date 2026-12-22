@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -13,6 +14,7 @@ JobStatus = Literal["running", "completed", "failed", "cancelled"]
 
 MAX_RETAINED_FINISHED_JOBS = 20
 MAX_LIVE_BUFFER_CHARS = 24_000
+DEFAULT_MAX_RUNNING_REVIEWS = 3
 
 
 def _append_capped(buf: str, chunk: str, limit: int = MAX_LIVE_BUFFER_CHARS) -> str:
@@ -20,6 +22,15 @@ def _append_capped(buf: str, chunk: str, limit: int = MAX_LIVE_BUFFER_CHARS) -> 
     if len(combined) > limit:
         return "...(earlier output trimmed)\n" + combined[-limit:]
     return combined
+
+
+def _max_running_reviews() -> int:
+    raw = os.environ.get("CLIPROXY_MAX_RUNNING_REVIEWS", str(DEFAULT_MAX_RUNNING_REVIEWS)).strip()
+    try:
+        val = int(raw)
+        return max(1, min(val, 20))
+    except ValueError:
+        return DEFAULT_MAX_RUNNING_REVIEWS
 
 
 @dataclass
@@ -48,11 +59,40 @@ class ReviewJob:
     finished_at: float | None = None
     _task: asyncio.Task[None] | None = field(default=None, repr=False)
     _done_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _on_terminal: Callable[[], None] | None = field(default=None, repr=False)
+    _on_change: Callable[[], None] | None = field(default=None, repr=False)
 
     @property
     def elapsed_seconds(self) -> float:
         end = self.finished_at if self.finished_at is not None else time.monotonic()
         return max(0.0, end - self.created_at)
+
+    def _notify_change(self) -> None:
+        if self._on_change is not None:
+            self._on_change()
+
+    def _finalize(
+        self,
+        status: JobStatus,
+        *,
+        result_text: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        if self.status != "running":
+            return
+        self.status = status
+        self.phase = status
+        if result_text is not None:
+            self.result_text = result_text
+        if error is not None:
+            self.error = error
+        now = time.monotonic()
+        self.finished_at = now
+        self.last_activity_at = now
+        self._done_event.set()
+        self._notify_change()
+        if self._on_terminal is not None:
+            self._on_terminal()
 
     def update_progress(self, step: int, phase: str, tool_trace: list[str]) -> None:
         prev_step = self.current_step
@@ -67,8 +107,8 @@ class ReviewJob:
             if self.live_reasoning:
                 self.live_reasoning = _append_capped(self.live_reasoning, label)
             if phase == "synthesizing":
-                # Start fresh output buffer for the final synthesis report
                 self.live_content = ""
+        self._notify_change()
 
     def append_chunk(self, kind: str, text: str) -> None:
         if not text:
@@ -78,24 +118,19 @@ class ReviewJob:
             self.live_reasoning = _append_capped(self.live_reasoning, text)
         elif kind == "content":
             self.live_content = _append_capped(self.live_content, text)
+        self._notify_change()
 
     def finish_success(self, result_text: str) -> None:
-        self.result_text = result_text
-        self.status = "completed"
-        self.phase = "completed"
-        self.finished_at = time.monotonic()
-        self.last_activity_at = self.finished_at
-        self._done_event.set()
+        self._finalize("completed", result_text=result_text)
 
     def finish_error(self, error_text: str) -> None:
-        self.error = error_text
-        self.status = "failed"
-        self.phase = "failed"
-        self.finished_at = time.monotonic()
-        self.last_activity_at = self.finished_at
-        self._done_event.set()
+        self._finalize("failed", error=error_text)
 
-    def to_summary_dict(self) -> dict[str, Any]:
+    def finish_cancelled(self) -> None:
+        self._finalize("cancelled")
+
+    def to_list_item_dict(self) -> dict[str, Any]:
+        """Lightweight summary for frequent Live Monitor polling (omits large text buffers)."""
         return {
             "job_id": self.job_id,
             "model": self.model,
@@ -111,18 +146,59 @@ class ReviewJob:
             "current_step": self.current_step,
             "elapsed_seconds": round(self.elapsed_seconds, 1),
             "tool_trace": list(self.tool_trace),
-            "live_reasoning": self.live_reasoning,
-            "live_content": self.live_content,
-            "result_text": self.result_text,
+            "has_reasoning": bool(self.live_reasoning),
+            "has_content": bool(self.live_content),
+            "has_result": bool(self.result_text),
             "error": self.error,
         }
+
+    def to_detail_dict(self) -> dict[str, Any]:
+        """Full job detail including live reasoning, live output, and final report."""
+        data = self.to_list_item_dict()
+        data["live_reasoning"] = self.live_reasoning
+        data["live_content"] = self.live_content
+        data["result_text"] = self.result_text
+        return data
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Backward-compatible alias for lightweight list summary."""
+        return self.to_list_item_dict()
 
 
 class ReviewJobManager:
     """Manages async background and tracked synchronous review jobs inside the MCP server."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_retained_finished: int = MAX_RETAINED_FINISHED_JOBS,
+        max_running: int | None = None,
+    ) -> None:
         self._jobs: dict[str, ReviewJob] = {}
+        self._max_retained_finished = max(1, max_retained_finished)
+        self._max_running_override = max_running
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    def _bump_revision(self) -> None:
+        self._revision += 1
+
+    def _running_limit(self) -> int:
+        if self._max_running_override is not None:
+            return max(1, self._max_running_override)
+        return _max_running_reviews()
+
+    def _assert_running_capacity(self) -> None:
+        running = sum(1 for j in self._jobs.values() if j.status == "running")
+        limit = self._running_limit()
+        if running >= limit:
+            raise RuntimeError(
+                f"Maximum concurrent running reviews ({limit}) reached. "
+                "Wait for an active review to finish or cancel one first."
+            )
 
     def register_sync(
         self,
@@ -136,6 +212,7 @@ class ReviewJobManager:
         focus: str = "",
     ) -> ReviewJob:
         """Create a tracked job entry for a synchronous `review_code` call."""
+        self._assert_running_capacity()
         self._prune_old_jobs()
         job_id = uuid.uuid4().hex[:8]
         job = ReviewJob(
@@ -148,8 +225,11 @@ class ReviewJobManager:
             max_steps=max_steps,
             focus=focus,
             is_background=False,
+            _on_terminal=self._prune_old_jobs,
+            _on_change=self._bump_revision,
         )
         self._jobs[job_id] = job
+        self._bump_revision()
         return job
 
     def start(
@@ -164,6 +244,7 @@ class ReviewJobManager:
         max_steps: int,
         focus: str = "",
     ) -> ReviewJob:
+        self._assert_running_capacity()
         self._prune_old_jobs()
         job_id = uuid.uuid4().hex[:8]
         job = ReviewJob(
@@ -176,6 +257,8 @@ class ReviewJobManager:
             max_steps=max_steps,
             focus=focus,
             is_background=True,
+            _on_terminal=self._prune_old_jobs,
+            _on_change=self._bump_revision,
         )
 
         async def _execute() -> None:
@@ -183,16 +266,14 @@ class ReviewJobManager:
                 result_text = await runner(job)
                 job.finish_success(result_text)
             except asyncio.CancelledError:
-                job.status = "cancelled"
-                job.phase = "cancelled"
-                job.finished_at = time.monotonic()
-                job._done_event.set()
+                job.finish_cancelled()
                 raise
             except Exception as exc:
                 job.finish_error(str(exc))
 
         job._task = asyncio.create_task(_execute(), name=f"review-job-{job_id}")
         self._jobs[job_id] = job
+        self._bump_revision()
         return job
 
     def get(self, job_id: str) -> ReviewJob | None:
@@ -220,18 +301,16 @@ class ReviewJobManager:
         job = self.get(job_id)
         if job is None:
             return None
-        if job.status == "running" and job._task is not None:
-            job._task.cancel()
-            job.status = "cancelled"
-            job.phase = "cancelled"
-            job.finished_at = time.monotonic()
-            job._done_event.set()
+        if job.status == "running":
+            if job._task is not None:
+                job._task.cancel()
+            job.finish_cancelled()
         return job
 
     def _prune_old_jobs(self) -> None:
         finished = [j for j in self._jobs.values() if j.status != "running"]
-        if len(finished) <= MAX_RETAINED_FINISHED_JOBS:
+        if len(finished) <= self._max_retained_finished:
             return
         finished.sort(key=lambda j: j.created_at)
-        for old in finished[: len(finished) - MAX_RETAINED_FINISHED_JOBS]:
+        for old in finished[: len(finished) - self._max_retained_finished]:
             self._jobs.pop(old.job_id, None)

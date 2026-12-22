@@ -57,8 +57,11 @@ interface JobSummary {
   current_step: number;
   elapsed_seconds: number;
   tool_trace: string[];
-  live_reasoning: string;
-  live_content: string;
+  has_reasoning?: boolean;
+  has_content?: boolean;
+  has_result?: boolean;
+  live_reasoning?: string;
+  live_content?: string;
   result_text?: string | null;
   error?: string | null;
 }
@@ -94,6 +97,8 @@ interface StructuredPayload {
   default_protocol?: string;
   preferences?: PreferencesData;
   jobs?: JobSummary[];
+  job?: JobSummary;
+  jobs_revision?: number;
   recent_images?: GeneratedImageItem[];
   images?: GeneratedImageItem[];
   data_url?: string;
@@ -117,9 +122,16 @@ let defaultImageModel = "gpt-image-2.6";
 let activeTab: "playground" | "image" | "monitor" = "playground";
 let isInlineCompareMode = false;
 let currentJobs: JobSummary[] = [];
+let lastJobsRevision = -1;
+let jobDetailCache = new Map<string, JobSummary>();
+let expandedJobReports = new Set<string>();
 let pollTimer: number | null = null;
 let pollInFlight = false;
 let hasAutoSwitchedToMonitor = false;
+
+let prefsSaveTimer: number | null = null;
+let prefsSaveInFlight = false;
+let prefsSavePending = false;
 
 let refImages: RefImageAttachment[] = [];
 let studioImages: GeneratedImageItem[] = [];
@@ -222,18 +234,58 @@ function formatLimitsLabel(info: ModelInfoItem | undefined): string {
   return parts.join(" · ");
 }
 
-async function persistPreferences(): Promise<void> {
-  try {
-    await app.callServerTool({
-      name: "app_save_preferences",
-      arguments: {
-        pinned_models: pinnedModels,
-        model_settings: modelSettings,
-      },
-    });
-  } catch {
-    // Non-fatal: keep in-memory state even if save fails.
+function snapshotPreferences(): {
+  pinned_models: string[];
+  model_settings: Record<string, ModelSetting>;
+} {
+  const settingsCopy: Record<string, ModelSetting> = {};
+  for (const [id, cfg] of Object.entries(modelSettings)) {
+    settingsCopy[id] = {
+      protocol: cfg.protocol,
+      reasoning_effort: cfg.reasoning_effort,
+      max_tokens: cfg.max_tokens ?? null,
+    };
   }
+  return {
+    pinned_models: [...pinnedModels],
+    model_settings: settingsCopy,
+  };
+}
+
+async function flushPreferencesSave(): Promise<void> {
+  if (prefsSaveInFlight) {
+    prefsSavePending = true;
+    return;
+  }
+  prefsSaveInFlight = true;
+  try {
+    do {
+      prefsSavePending = false;
+      const snapshot = snapshotPreferences();
+      const res = await app.callServerTool({
+        name: "app_save_preferences",
+        arguments: snapshot,
+      });
+      const { errorText } = extractToolPayload(res);
+      if (errorText) {
+        elStatusText.textContent = `偏好設定尚未儲存：${errorText}`;
+      }
+    } while (prefsSavePending);
+  } catch (err) {
+    elStatusText.textContent = `偏好設定尚未儲存：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    prefsSaveInFlight = false;
+  }
+}
+
+function persistPreferences(): void {
+  if (prefsSaveTimer !== null) {
+    window.clearTimeout(prefsSaveTimer);
+  }
+  prefsSaveTimer = window.setTimeout(() => {
+    prefsSaveTimer = null;
+    void flushPreferencesSave();
+  }, 300);
 }
 
 function togglePin(id: string): void {
@@ -1139,7 +1191,12 @@ function renderJobs(jobs: JobSummary[]): void {
       card.appendChild(chips);
     }
 
-    if (job.live_reasoning) {
+    const detail = jobDetailCache.get(job.job_id);
+    const liveReasoning = detail?.live_reasoning ?? job.live_reasoning ?? "";
+    const liveContent = detail?.live_content ?? job.live_content ?? "";
+    const resultText = detail?.result_text ?? job.result_text ?? null;
+
+    if (liveReasoning) {
       const details = document.createElement("details");
       details.className = "reasoning-box";
       if (job.status === "running") details.open = true;
@@ -1150,7 +1207,7 @@ function renderJobs(jobs: JobSummary[]): void {
       pre.className = "stream-pre";
       const key = `${job.job_id}:reasoning`;
       pre.dataset.streamKey = key;
-      pre.textContent = job.live_reasoning;
+      pre.textContent = liveReasoning;
       details.append(summary, pre);
       card.appendChild(details);
     }
@@ -1160,7 +1217,7 @@ function renderJobs(jobs: JobSummary[]): void {
       errBox.className = "card-body card-error";
       errBox.textContent = `Error: ${job.error}`;
       card.appendChild(errBox);
-    } else if (job.status === "running" && job.live_content) {
+    } else if (job.status === "running" && liveContent) {
       const sec = document.createElement("div");
       sec.className = "stream-section";
       const lbl = document.createElement("div");
@@ -1169,19 +1226,38 @@ function renderJobs(jobs: JobSummary[]): void {
       const pre = document.createElement("pre");
       pre.className = "stream-pre";
       pre.dataset.streamKey = `${job.job_id}:content`;
-      pre.textContent = job.live_content;
+      pre.textContent = liveContent;
       sec.append(lbl, pre);
       card.appendChild(sec);
-    } else if (job.status === "completed" && job.result_text) {
+    } else if (job.status === "completed" && (resultText || job.has_result)) {
       const details = document.createElement("details");
       details.className = "stream-section";
+      details.open = expandedJobReports.has(job.job_id);
       const summary = document.createElement("summary");
       summary.className = "section-label";
       summary.style.cursor = "pointer";
       summary.textContent = "展開完整審查報告";
       const body = document.createElement("div");
       body.className = "card-body";
-      renderMarkdown(body, job.result_text);
+      if (resultText) {
+        renderMarkdown(body, resultText);
+      } else {
+        body.textContent = "載入審查報告中...";
+      }
+      details.addEventListener("toggle", () => {
+        if (details.open) {
+          expandedJobReports.add(job.job_id);
+          if (!detail?.result_text) {
+            void fetchJobDetail(job.job_id).then((loaded) => {
+              if (loaded?.result_text) {
+                renderJobs(currentJobs);
+              }
+            });
+          }
+        } else {
+          expandedJobReports.delete(job.job_id);
+        }
+      });
       details.append(summary, body);
       card.appendChild(details);
     }
@@ -1202,9 +1278,18 @@ function renderJobs(jobs: JobSummary[]): void {
             name: "app_cancel_job",
             arguments: { job_id: job.job_id },
           });
-          const { payload } = extractToolPayload(res);
-          if (payload?.jobs) renderJobs(payload.jobs);
-        } catch {
+          const { payload, errorText } = extractToolPayload(res);
+          if (errorText) {
+            elMonitorStatus.textContent = `中止失敗：${errorText}`;
+            btnCancel.disabled = false;
+            btnCancel.textContent = "中止任務";
+            return;
+          }
+          if (payload?.jobs) {
+            applyJobsSnapshot(payload.jobs, payload.jobs_revision);
+          }
+        } catch (err) {
+          elMonitorStatus.textContent = `中止失敗：${err instanceof Error ? err.message : String(err)}`;
           btnCancel.disabled = false;
           btnCancel.textContent = "中止任務";
         }
@@ -1212,15 +1297,21 @@ function renderJobs(jobs: JobSummary[]): void {
       actions.appendChild(btnCancel);
     }
 
-    const copySource = job.result_text || job.live_content;
-    if (copySource) {
+    const copySource = resultText || liveContent;
+    if (copySource || (job.status === "completed" && job.has_result)) {
       const btnCopy = document.createElement("button");
       btnCopy.type = "button";
       btnCopy.className = "btn";
       btnCopy.textContent = "複製報告";
       btnCopy.addEventListener("click", async () => {
+        let textToCopy = copySource;
+        if (!textToCopy) {
+          const loaded = await fetchJobDetail(job.job_id);
+          textToCopy = loaded?.result_text || loaded?.live_content || "";
+        }
+        if (!textToCopy) return;
         try {
-          await navigator.clipboard.writeText(copySource);
+          await navigator.clipboard.writeText(textToCopy);
           btnCopy.textContent = "已複製 ✓";
           setTimeout(() => (btnCopy.textContent = "複製報告"), 1500);
         } catch {
@@ -1237,11 +1328,21 @@ function renderJobs(jobs: JobSummary[]): void {
         btnAttach.addEventListener("click", async () => {
           btnAttach.disabled = true;
           try {
+            let textToAttach = copySource;
+            if (!textToAttach) {
+              const loaded = await fetchJobDetail(job.job_id);
+              textToAttach = loaded?.result_text || "";
+            }
+            if (!textToAttach) {
+              btnAttach.textContent = "無內容";
+              btnAttach.disabled = false;
+              return;
+            }
             await app.updateModelContext({
               content: [
                 {
                   type: "text",
-                  text: `[CLIProxy Review (${job.model})]\n\n${copySource}`,
+                  text: `[CLIProxy Review (${job.model})]\n\n${textToAttach}`,
                   _meta: {
                     "com.google.antigravity/ui": {
                       label: `Review: ${job.model}`,
@@ -1281,6 +1382,39 @@ function renderJobs(jobs: JobSummary[]): void {
   }
 }
 
+function applyJobsSnapshot(jobs: JobSummary[], revision?: number): void {
+  if (typeof revision === "number") {
+    if (revision < lastJobsRevision) {
+      return;
+    }
+    lastJobsRevision = revision;
+  }
+  const activeIds = new Set(jobs.map((j) => j.job_id));
+  for (const cachedId of Array.from(jobDetailCache.keys())) {
+    if (!activeIds.has(cachedId)) {
+      jobDetailCache.delete(cachedId);
+    }
+  }
+  renderJobs(jobs);
+}
+
+async function fetchJobDetail(jobId: string): Promise<JobSummary | null> {
+  try {
+    const res = await app.callServerTool({
+      name: "app_get_job",
+      arguments: { job_id: jobId },
+    });
+    const { payload } = extractToolPayload(res);
+    if (payload?.job) {
+      jobDetailCache.set(jobId, payload.job);
+      return payload.job;
+    }
+  } catch {
+    // Ignore transient fetch errors
+  }
+  return null;
+}
+
 async function pollJobsNow(): Promise<void> {
   if (pollInFlight || isInlineCompareMode) return;
   pollInFlight = true;
@@ -1291,7 +1425,18 @@ async function pollJobsNow(): Promise<void> {
     });
     const { payload } = extractToolPayload(res);
     if (payload && Array.isArray(payload.jobs)) {
-      renderJobs(payload.jobs);
+      const rev = payload.jobs_revision;
+      if (typeof rev === "number" && rev < lastJobsRevision) {
+        return;
+      }
+      // Fetch full live streaming buffers only for actively running jobs when on Monitor tab
+      if (activeTab === "monitor") {
+        const runningIds = payload.jobs
+          .filter((j) => j.status === "running")
+          .map((j) => j.job_id);
+        await Promise.all(runningIds.map((id) => fetchJobDetail(id)));
+      }
+      applyJobsSnapshot(payload.jobs, rev);
     }
   } catch {
     // Ignore transient poll errors
@@ -1373,13 +1518,15 @@ function applyPayload(payload: StructuredPayload | undefined): void {
       ? [...payload.preferences.pinned_models]
       : [];
     const savedSettings = payload.preferences.model_settings || {};
+    const replacedSettings: Record<string, ModelSetting> = {};
     for (const [id, cfg] of Object.entries(savedSettings)) {
-      modelSettings[id] = {
+      replacedSettings[id] = {
         protocol: cfg.protocol === "anthropic" || cfg.protocol === "openai" ? cfg.protocol : inferProtocol(id),
         reasoning_effort: cfg.reasoning_effort || "medium",
         max_tokens: cfg.max_tokens ?? null,
       };
     }
+    modelSettings = replacedSettings;
     if (pinnedModels.length > 0 && allModels.length === 0) {
       catalogExpanded = false;
     }
@@ -1414,7 +1561,7 @@ function applyPayload(payload: StructuredPayload | undefined): void {
   }
 
   if (Array.isArray(payload.jobs)) {
-    renderJobs(payload.jobs);
+    applyJobsSnapshot(payload.jobs, payload.jobs_revision);
   }
 
   if (payload.prompt) {

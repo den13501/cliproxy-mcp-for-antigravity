@@ -34,6 +34,9 @@
 | `CLIPROXY_PROTOCOL` | ❌ | `openai` | 預設協定：`openai` 或 `anthropic`（單次呼叫時仍可用 `protocol` 參數覆蓋） |
 | `CLIPROXY_TIMEOUT` | ❌ | `180` | 請求逾時秒數（推理模型建議設 180 秒以上） |
 | `CLIPROXY_STREAM` | ❌ | `true` | 是否啟用 SSE 串流接收審查思考過程與輸出（設為 `false` 可切回非串流模式） |
+| `CLIPROXY_ALLOWED_WORKSPACE_ROOTS` | ❌ | `""` | 選配安全邊界：以系統路徑分隔符（Windows `;`、macOS/Linux `:`）列出允許 `review_code` 與圖片讀寫的根目錄 |
+| `CLIPROXY_ALLOWED_IMAGE_HOSTS` | ❌ | `""` | 選配：當上游以外部 URL 回傳圖片時，允許下載的額外主機名稱（逗號分隔；預設僅信任 CLIProxy 本身主機） |
+| `CLIPROXY_MAX_RUNNING_REVIEWS` | ❌ | `3` | 同時執行中的程式碼審查任務上限 |
 
 ## 在 Antigravity 中設定
 

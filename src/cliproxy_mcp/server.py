@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
-import mimetypes
 import os
 import time
-import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,6 +20,13 @@ from cliproxy_mcp.client import (
     ImageGenerationResponse,
     ModelInfo,
     ModelResponse,
+)
+from cliproxy_mcp.images import (
+    MAX_REFERENCE_IMAGES,
+    MAX_TOTAL_IMAGE_BYTES,
+    ImageRegistry,
+    decode_data_url_image,
+    load_reference_files,
 )
 from cliproxy_mcp.jobs import ReviewJob, ReviewJobManager
 from cliproxy_mcp.preferences import Preferences, PreferencesStore
@@ -56,30 +59,20 @@ ImageQuality = Literal["auto", "low", "medium", "high"]
 ImageBackground = Literal["auto", "transparent", "opaque"]
 ImageFormat = Literal["png", "jpeg", "webp"]
 
-MAX_REGISTERED_IMAGES = 50
+MAX_COMPARE_TARGETS = 8
+MAX_CONCURRENT_MODEL_CALLS = 4
 
 mcp = MCPServer("cliproxy")
 _review_jobs = ReviewJobManager()
-_generated_images: dict[str, dict[str, Any]] = {}
+_image_registry = ImageRegistry()
+_model_call_semaphore: asyncio.Semaphore | None = None
 
 
-def _default_image_dir() -> Path:
-    override = os.environ.get("CLIPROXY_IMAGE_DIR", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    return Path.home() / ".gemini" / "config" / "cliproxy_images"
-
-
-def _ext_for_mime(mime_type: str, fallback_format: str = "png") -> str:
-    lower = mime_type.lower()
-    if "jpeg" in lower or "jpg" in lower:
-        return ".jpg"
-    if "webp" in lower:
-        return ".webp"
-    if "png" in lower:
-        return ".png"
-    fmt = fallback_format.strip().lower().lstrip(".")
-    return ".jpg" if fmt in {"jpg", "jpeg"} else f".{fmt or 'png'}"
+def _get_model_semaphore() -> asyncio.Semaphore:
+    global _model_call_semaphore
+    if _model_call_semaphore is None:
+        _model_call_semaphore = asyncio.Semaphore(MAX_CONCURRENT_MODEL_CALLS)
+    return _model_call_semaphore
 
 
 def _save_and_register_images(
@@ -87,56 +80,16 @@ def _save_and_register_images(
     *,
     prompt: str,
     output_path: str | None = None,
+    overwrite: bool = False,
     elapsed: float = 0.0,
 ) -> list[dict[str, Any]]:
-    saved_items: list[dict[str, Any]] = []
-    total = len(resp.images)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-    for idx, img in enumerate(resp.images, start=1):
-        ext = _ext_for_mime(img.mime_type, resp.output_format)
-        image_id = uuid.uuid4().hex[:10]
-
-        if output_path and output_path.strip():
-            raw_target = Path(output_path.strip()).expanduser()
-            if raw_target.is_dir() or output_path.strip().endswith(("/", "\\")):
-                target = raw_target / f"{timestamp}_{image_id}{ext}"
-            else:
-                if not raw_target.suffix:
-                    raw_target = raw_target.with_suffix(ext)
-                if total > 1:
-                    target = raw_target.with_name(f"{raw_target.stem}_{idx}{raw_target.suffix}")
-                else:
-                    target = raw_target
-        else:
-            suffix = f"_{idx}" if total > 1 else ""
-            target = _default_image_dir() / f"{timestamp}_{image_id}{suffix}{ext}"
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(img.data)
-        resolved = target.resolve()
-
-        record = {
-            "image_id": image_id,
-            "path": str(resolved),
-            "mime_type": img.mime_type,
-            "bytes": len(img.data),
-            "model": resp.model,
-            "size": resp.size,
-            "quality": resp.quality,
-            "background": resp.background,
-            "elapsed": round(elapsed, 2),
-            "prompt": prompt,
-            "revised_prompt": img.revised_prompt,
-        }
-        _generated_images[image_id] = record
-        while len(_generated_images) > MAX_REGISTERED_IMAGES:
-            oldest_key = next(iter(_generated_images))
-            _generated_images.pop(oldest_key, None)
-
-        saved_items.append(record)
-
-    return saved_items
+    return _image_registry.save_and_register(
+        resp,
+        prompt=prompt,
+        output_path=output_path,
+        overwrite=overwrite,
+        elapsed=elapsed,
+    )
 
 
 def _format_image_summary(
@@ -161,39 +114,6 @@ def _format_image_summary(
         if item.get("revised_prompt"):
             lines.append(f"   Revised prompt: {item['revised_prompt']}")
     return "\n".join(lines)
-
-
-def _load_reference_files(image_paths: list[str]) -> list[tuple[str, bytes, str]]:
-    if not image_paths:
-        raise CLIProxyError("image_paths cannot be empty.")
-    loaded: list[tuple[str, bytes, str]] = []
-    for raw_path in image_paths:
-        p = Path(raw_path).expanduser().resolve()
-        if not p.is_file():
-            raise CLIProxyError(f"Reference image not found: {raw_path}")
-        guessed, _ = mimetypes.guess_type(p.name)
-        mime = guessed if (guessed and guessed.startswith("image/")) else "image/png"
-        loaded.append((p.name, p.read_bytes(), mime))
-    return loaded
-
-
-def _decode_data_url_image(name: str, data_url: str) -> tuple[str, bytes, str]:
-    raw = data_url.strip()
-    mime = "image/png"
-    b64_part = raw
-    if raw.startswith("data:"):
-        header, sep, body = raw.partition(",")
-        if not sep:
-            raise CLIProxyError(f"Invalid data URL for reference image {name!r}.")
-        b64_part = body
-        meta = header[5:].split(";")[0].strip().lower()
-        if meta.startswith("image/"):
-            mime = meta
-    try:
-        img_bytes = base64.b64decode(b64_part)
-    except Exception as exc:
-        raise CLIProxyError(f"Invalid base64 image payload for {name!r}: {exc}") from exc
-    return (name or "reference.png", img_bytes, mime)
 
 
 def _get_client() -> CLIProxyClient:
@@ -273,9 +193,14 @@ async def _run_targets_structured(
     system_prompt: str | None = None,
     temperature: float | None = None,
 ) -> list[dict[str, Any]]:
+    if len(targets) > MAX_COMPARE_TARGETS:
+        raise CLIProxyError(
+            f"Too many models requested ({len(targets)}); maximum per call is {MAX_COMPARE_TARGETS}."
+        )
     config = CLIProxyConfig.from_env()
     client = CLIProxyClient(config)
     prefs = _get_prefs_store().load()
+    sem = _get_model_semaphore()
 
     async def _query_one(target: dict[str, Any]) -> dict[str, Any]:
         raw_model = str(target.get("model", "")).strip()
@@ -291,17 +216,22 @@ async def _run_targets_structured(
                 prefs,
                 protocol=raw_protocol,
                 reasoning_effort=raw_effort,
-                max_tokens=raw_max_tokens if isinstance(raw_max_tokens, int) else None,
+                max_tokens=(
+                    raw_max_tokens
+                    if isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool)
+                    else None
+                ),
             )
-            resp = await client.chat(
-                [{"role": "user", "content": prompt}],
-                model=model_id,
-                system_prompt=system_prompt,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                reasoning_effort=effort,
-                protocol=protocol,
-            )
+            async with sem:
+                resp = await client.chat(
+                    [{"role": "user", "content": prompt}],
+                    model=model_id,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    reasoning_effort=effort,
+                    protocol=protocol,
+                )
             elapsed = round(time.perf_counter() - start, 2)
             return {
                 "model": resp.model,
@@ -343,9 +273,12 @@ def _format_comparison_markdown(results: list[dict[str, Any]]) -> str:
 
 
 async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
-    prefs = _get_prefs_store().load()
-    jobs = [j.to_summary_dict() for j in _review_jobs.list_jobs()]
-    recent_images = list(reversed(list(_generated_images.values())))[:12]
+    try:
+        prefs = _get_prefs_store().load()
+    except Exception:
+        prefs = Preferences()
+    jobs = [j.to_list_item_dict() for j in _review_jobs.list_jobs()]
+    recent_images = _image_registry.recent()
     try:
         config = CLIProxyConfig.from_env()
         client = CLIProxyClient(config)
@@ -358,6 +291,7 @@ async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
             "default_protocol": config.default_protocol,
             "preferences": prefs.to_dict(),
             "jobs": jobs,
+            "jobs_revision": _review_jobs.revision,
             "recent_images": recent_images,
             "prompt": prompt,
             "error": None,
@@ -371,6 +305,7 @@ async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
             "default_protocol": os.environ.get("CLIPROXY_PROTOCOL", "openai").strip(),
             "preferences": prefs.to_dict(),
             "jobs": jobs,
+            "jobs_revision": _review_jobs.revision,
             "recent_images": recent_images,
             "prompt": prompt,
             "error": str(exc),
@@ -549,7 +484,9 @@ async def ask_model(
         workspace_dir: Optional workspace root directory (required if `file_paths` is set).
         file_paths: Optional list of relative file paths inside `workspace_dir` to attach automatically.
     """
-    full_prompt = _attach_workspace_files(prompt, workspace_dir, file_paths)
+    full_prompt = await asyncio.to_thread(
+        _attach_workspace_files, prompt, workspace_dir, file_paths
+    )
     config = CLIProxyConfig.from_env()
     prefs = _get_prefs_store().load()
     target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
@@ -626,7 +563,8 @@ async def review_code(
         max_tokens=None,
     )
     resolved_explore = _resolve_explore_effort(resolved_effort, explore_reasoning_effort)
-    review_prompt = _build_review_prompt(
+    review_prompt = await asyncio.to_thread(
+        _build_review_prompt,
         sandbox,
         focus=focus,
         file_paths=file_paths,
@@ -664,6 +602,9 @@ async def review_code(
         formatted = _format_agentic_response(resp, include_reasoning=include_reasoning)
         job.finish_success(formatted)
         return formatted
+    except asyncio.CancelledError:
+        job.finish_cancelled()
+        raise
     except Exception as exc:
         job.finish_error(str(exc))
         raise
@@ -718,7 +659,8 @@ async def start_review_code(
         max_tokens=None,
     )
     resolved_explore = _resolve_explore_effort(resolved_effort, explore_reasoning_effort)
-    review_prompt = _build_review_prompt(
+    review_prompt = await asyncio.to_thread(
+        _build_review_prompt,
         sandbox,
         focus=focus,
         file_paths=file_paths,
@@ -953,12 +895,10 @@ async def app_save_preferences(
 ) -> CallToolResult:
     """App-only tool: persist pinned models and per-model protocol/thinking preferences."""
     store = _get_prefs_store()
-    saved = store.save(
-        Preferences(
-            pinned_models=pinned_models,
-            model_settings=model_settings,
-        )
+    sanitized = Preferences.from_dict(
+        {"pinned_models": pinned_models, "model_settings": model_settings}
     )
+    saved = await asyncio.to_thread(store.save, sanitized)
     payload = {"preferences": saved.to_dict()}
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
@@ -999,8 +939,27 @@ async def app_run_models(
 
 @mcp.tool(meta=APP_ONLY_META)
 async def app_list_jobs() -> CallToolResult:
-    """App-only tool: return live and recent code review jobs for the Live Monitor tab."""
-    payload = {"jobs": [j.to_summary_dict() for j in _review_jobs.list_jobs()]}
+    """App-only tool: return lightweight job summaries and revision for the Live Monitor tab."""
+    payload = {
+        "jobs": [j.to_list_item_dict() for j in _review_jobs.list_jobs()],
+        "jobs_revision": _review_jobs.revision,
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_get_job(job_id: str) -> CallToolResult:
+    """App-only tool: return full live reasoning, output, and result for a single review job."""
+    job = _review_jobs.get(job_id)
+    if job is None:
+        raise CLIProxyError(f"Review job not found: {job_id!r}")
+    payload = {
+        "job": job.to_detail_dict(),
+        "jobs_revision": _review_jobs.revision,
+    }
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
         structured_content=payload,
@@ -1009,9 +968,14 @@ async def app_list_jobs() -> CallToolResult:
 
 @mcp.tool(meta=APP_ONLY_META)
 async def app_cancel_job(job_id: str) -> CallToolResult:
-    """App-only tool: cancel a running background review job from the Live Monitor UI."""
-    _review_jobs.cancel(job_id)
-    payload = {"jobs": [j.to_summary_dict() for j in _review_jobs.list_jobs()]}
+    """App-only tool: cancel a running review job from the Live Monitor UI."""
+    job = _review_jobs.cancel(job_id)
+    if job is None:
+        raise CLIProxyError(f"Review job not found: {job_id!r}")
+    payload = {
+        "jobs": [j.to_list_item_dict() for j in _review_jobs.list_jobs()],
+        "jobs_revision": _review_jobs.revision,
+    }
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
         structured_content=payload,
@@ -1028,6 +992,7 @@ async def generate_image(
     output_format: ImageFormat = "png",
     n: int = 1,
     output_path: str | None = None,
+    overwrite: bool = False,
 ) -> CallToolResult:
     """Generate image(s) using an image model on your CLIProxy (e.g. `gpt-image-2.6`) and save to disk.
 
@@ -1039,7 +1004,8 @@ async def generate_image(
         background: Background mode ("auto", "transparent", "opaque"). Use "transparent" with png/webp for icons/stickers.
         output_format: Output file format ("png", "jpeg", "webp").
         n: Number of images to generate (1-4, default: 1).
-        output_path: Optional file path or directory to save the generated image(s). Defaults to `~/.gemini/config/cliproxy_images/`.
+        output_path: Optional image file path (.png/.jpg/.webp) or directory to save into. Defaults to `~/.gemini/config/cliproxy_images/`.
+        overwrite: Allow overwriting an existing file at `output_path` (default: false for safety).
     """
     client = _get_client()
     start = time.perf_counter()
@@ -1053,7 +1019,14 @@ async def generate_image(
         n=n,
     )
     elapsed = time.perf_counter() - start
-    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    saved_items = await asyncio.to_thread(
+        _save_and_register_images,
+        resp,
+        prompt=prompt,
+        output_path=output_path,
+        overwrite=overwrite,
+        elapsed=elapsed,
+    )
     summary = _format_image_summary(saved_items, action="Generated Image", model=resp.model, elapsed=elapsed)
     return CallToolResult(
         content=[TextContent(type="text", text=summary)],
@@ -1081,6 +1054,7 @@ async def edit_image(
     input_fidelity: Literal["low", "high"] | None = None,
     n: int = 1,
     output_path: str | None = None,
+    overwrite: bool = False,
 ) -> CallToolResult:
     """Edit or restyle local reference image(s) using a CLIProxy image model (e.g. `gpt-image-2.6`).
 
@@ -1089,7 +1063,7 @@ async def edit_image(
 
     Args:
         prompt: Instructions describing how to transform or combine the reference image(s).
-        image_paths: One or more local file paths to reference images (PNG/JPEG/WebP).
+        image_paths: One or more local file paths to validated PNG/JPEG/WebP reference images.
         mask_path: Optional path to a PNG mask with transparent areas indicating regions to edit.
         model: Image model ID (e.g. "gpt-image-2.6"). Defaults to CLIPROXY_DEFAULT_IMAGE_MODEL or "gpt-image-2.6".
         size: Output dimensions ("auto", "1024x1024", "1536x1024", "1024x1536").
@@ -1098,12 +1072,13 @@ async def edit_image(
         output_format: Output file format ("png", "jpeg", "webp").
         input_fidelity: Optional fidelity to reference details ("low" or "high").
         n: Number of variations to generate (1-4, default: 1).
-        output_path: Optional file path or directory to save the edited image(s).
+        output_path: Optional image file path (.png/.jpg/.webp) or directory to save into.
+        overwrite: Allow overwriting an existing file at `output_path` (default: false for safety).
     """
-    references = _load_reference_files(image_paths)
+    references = await asyncio.to_thread(load_reference_files, image_paths)
     mask_tuple: tuple[str, bytes, str] | None = None
     if mask_path and mask_path.strip():
-        mask_tuple = _load_reference_files([mask_path])[0]
+        mask_tuple = (await asyncio.to_thread(load_reference_files, [mask_path]))[0]
 
     client = _get_client()
     start = time.perf_counter()
@@ -1120,7 +1095,14 @@ async def edit_image(
         n=n,
     )
     elapsed = time.perf_counter() - start
-    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    saved_items = await asyncio.to_thread(
+        _save_and_register_images,
+        resp,
+        prompt=prompt,
+        output_path=output_path,
+        overwrite=overwrite,
+        elapsed=elapsed,
+    )
     summary = _format_image_summary(saved_items, action="Edited Image", model=resp.model, elapsed=elapsed)
     return CallToolResult(
         content=[TextContent(type="text", text=summary)],
@@ -1145,6 +1127,7 @@ async def app_generate_image(
     output_format: ImageFormat = "png",
     n: int = 1,
     output_path: str | None = None,
+    overwrite: bool = False,
 ) -> CallToolResult:
     """App-only tool: generate image(s) from the Image Studio tab."""
     client = _get_client()
@@ -1159,7 +1142,14 @@ async def app_generate_image(
         n=n,
     )
     elapsed = time.perf_counter() - start
-    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    saved_items = await asyncio.to_thread(
+        _save_and_register_images,
+        resp,
+        prompt=prompt,
+        output_path=output_path,
+        overwrite=overwrite,
+        elapsed=elapsed,
+    )
     payload = {
         "mode": "image",
         "action": "generate",
@@ -1187,28 +1177,43 @@ async def app_edit_image(
     input_fidelity: Literal["low", "high"] | None = None,
     n: int = 1,
     output_path: str | None = None,
+    overwrite: bool = False,
 ) -> CallToolResult:
     """App-only tool: edit image(s) using uploaded data URLs and/or previously generated image IDs."""
-    references: list[tuple[str, bytes, str]] = []
-    for img_id in reference_image_ids or []:
-        rec = _generated_images.get(img_id)
-        if rec is None:
-            raise CLIProxyError(f"Generated image ID not found in session: {img_id!r}")
-        p = Path(rec["path"])
-        if not p.is_file():
-            raise CLIProxyError(f"Generated image file no longer exists on disk: {p}")
-        references.append((p.name, p.read_bytes(), str(rec["mime_type"])))
+    total_refs = len(reference_image_ids or []) + len(reference_data_urls or [])
+    if total_refs == 0:
+        raise CLIProxyError("Please attach at least one reference image.")
+    if total_refs > MAX_REFERENCE_IMAGES:
+        raise CLIProxyError(
+            f"Too many reference images ({total_refs}); maximum is {MAX_REFERENCE_IMAGES}."
+        )
 
-    for item in reference_data_urls or []:
-        references.append(
-            _decode_data_url_image(
+    def _gather_refs() -> list[tuple[str, bytes, str]]:
+        refs: list[tuple[str, bytes, str]] = []
+        total_bytes = 0
+        for img_id in reference_image_ids or []:
+            p, data, mime = _image_registry.read_verified_bytes(img_id)
+            total_bytes += len(data)
+            if total_bytes > MAX_TOTAL_IMAGE_BYTES:
+                raise CLIProxyError(
+                    f"Total reference image payload exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB."
+                )
+            refs.append((p.name, data, mime))
+
+        for item in reference_data_urls or []:
+            fname, data, mime = decode_data_url_image(
                 str(item.get("name") or "reference.png"),
                 str(item.get("data_url") or ""),
             )
-        )
+            total_bytes += len(data)
+            if total_bytes > MAX_TOTAL_IMAGE_BYTES:
+                raise CLIProxyError(
+                    f"Total reference image payload exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB."
+                )
+            refs.append((fname, data, mime))
+        return refs
 
-    if not references:
-        raise CLIProxyError("Please attach at least one reference image.")
+    references = await asyncio.to_thread(_gather_refs)
 
     client = _get_client()
     start = time.perf_counter()
@@ -1224,7 +1229,14 @@ async def app_edit_image(
         n=n,
     )
     elapsed = time.perf_counter() - start
-    saved_items = _save_and_register_images(resp, prompt=prompt, output_path=output_path, elapsed=elapsed)
+    saved_items = await asyncio.to_thread(
+        _save_and_register_images,
+        resp,
+        prompt=prompt,
+        output_path=output_path,
+        overwrite=overwrite,
+        elapsed=elapsed,
+    )
     payload = {
         "mode": "image",
         "action": "edit",
@@ -1241,20 +1253,8 @@ async def app_edit_image(
 
 @mcp.tool(meta=APP_ONLY_META)
 async def app_read_image(image_id: str) -> CallToolResult:
-    """App-only tool: return a base64 data URL preview for an image generated by this server."""
-    rec = _generated_images.get(image_id.strip())
-    if rec is None:
-        raise CLIProxyError(f"Image not found in session registry: {image_id!r}")
-    p = Path(rec["path"])
-    if not p.is_file():
-        raise CLIProxyError(f"Image file missing on disk: {p}")
-    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-    payload = {
-        "image_id": image_id,
-        "path": str(p),
-        "mime_type": rec["mime_type"],
-        "data_url": f"data:{rec['mime_type']};base64,{b64}",
-    }
+    """App-only tool: return a hash-verified base64 data URL preview for a generated image."""
+    payload = await asyncio.to_thread(_image_registry.read_data_url, image_id)
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
         structured_content=payload,
