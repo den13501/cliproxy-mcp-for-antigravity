@@ -2,6 +2,15 @@
 
 一個輕量的 **MCP (Model Context Protocol) Server**，讓你可以在 **Google Antigravity**（或其他支援 MCP 的客戶端）中靈活調用自己架設的 **CLIProxy** 上的各種模型（支援 OpenAI `/v1/chat/completions` 與 Anthropic `/v1/messages` 格式）。
 
+## 跨客戶端開發計畫
+
+本專案規劃以 **CLIProxy MCP** 為通用名稱，沿用同一份 Python Server 支援 Antigravity 與 Cline。下方安裝方式對應目前版本；Profiles 等提案尚未實作。
+
+- [開發路線與驗收條件](ROADMAP.md)
+- [工具群組、Profiles 與權限設計](docs/profiles.md)
+- [跨客戶端實測紀錄](docs/compatibility.md)
+- [雙機協作與 AI Agent 交接](AGENTS.md)
+
 ## 提供的工具（Tools）與互動介面（MCP App）
 
 - `list_models(filter?)`：列出 CLIProxy 上可用的模型清單，支援關鍵字篩選（例如 `"astra"`、`"claude"`）。
