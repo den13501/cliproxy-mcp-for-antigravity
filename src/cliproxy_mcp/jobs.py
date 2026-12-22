@@ -19,9 +19,13 @@ DEFAULT_MAX_RUNNING_REVIEWS = 3
 
 def _append_capped(buf: str, chunk: str, limit: int = MAX_LIVE_BUFFER_CHARS) -> str:
     combined = buf + chunk
-    if len(combined) > limit:
-        return "...(earlier output trimmed)\n" + combined[-limit:]
-    return combined
+    if len(combined) <= limit:
+        return combined
+    prefix = "...(earlier output trimmed)\n"
+    keep = max(0, limit - len(prefix))
+    if keep == 0:
+        return combined[-limit:]
+    return prefix + combined[-keep:]
 
 
 def _max_running_reviews() -> int:
@@ -215,6 +219,11 @@ class ReviewJobManager:
         self._assert_running_capacity()
         self._prune_old_jobs()
         job_id = uuid.uuid4().hex[:8]
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+
         job = ReviewJob(
             job_id=job_id,
             model=model,
@@ -225,6 +234,7 @@ class ReviewJobManager:
             max_steps=max_steps,
             focus=focus,
             is_background=False,
+            _task=current_task,
             _on_terminal=self._prune_old_jobs,
             _on_change=self._bump_revision,
         )
@@ -302,8 +312,11 @@ class ReviewJobManager:
         if job is None:
             return None
         if job.status == "running":
-            if job._task is not None:
-                job._task.cancel()
+            if job._task is None:
+                raise RuntimeError(
+                    f"Cannot cancel job {job.job_id!r}: no active asyncio task is bound to it."
+                )
+            job._task.cancel()
             job.finish_cancelled()
         return job
 
@@ -311,6 +324,6 @@ class ReviewJobManager:
         finished = [j for j in self._jobs.values() if j.status != "running"]
         if len(finished) <= self._max_retained_finished:
             return
-        finished.sort(key=lambda j: j.created_at)
+        finished.sort(key=lambda j: j.finished_at if j.finished_at is not None else j.created_at)
         for old in finished[: len(finished) - self._max_retained_finished]:
             self._jobs.pop(old.job_id, None)

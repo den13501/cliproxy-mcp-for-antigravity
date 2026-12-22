@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import fnmatch
 import os
-import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,38 @@ ALLOWED_ENV_EXAMPLES = {
     ".env.dist",
 }
 
+# Git exclusion pathspecs for definite secret patterns (paired with exact post-filtering)
+GIT_SENSITIVE_EXCLUDES = (
+    ":(exclude,glob).env",
+    ":(exclude,glob)**/.env",
+    ":(exclude,glob)*.pem",
+    ":(exclude,glob)**/*.pem",
+    ":(exclude,glob)*.key",
+    ":(exclude,glob)**/*.key",
+    ":(exclude,glob)*.p12",
+    ":(exclude,glob)**/*.p12",
+    ":(exclude,glob)*.pfx",
+    ":(exclude,glob)**/*.pfx",
+    ":(exclude,glob)*.kdbx",
+    ":(exclude,glob)**/*.kdbx",
+    ":(exclude,glob)id_rsa",
+    ":(exclude,glob)**/id_rsa",
+    ":(exclude,glob)id_dsa",
+    ":(exclude,glob)**/id_dsa",
+    ":(exclude,glob)id_ecdsa",
+    ":(exclude,glob)**/id_ecdsa",
+    ":(exclude,glob)id_ed25519",
+    ":(exclude,glob)**/id_ed25519",
+    ":(exclude,glob).npmrc",
+    ":(exclude,glob)**/.npmrc",
+    ":(exclude,glob).pypirc",
+    ":(exclude,glob)**/.pypirc",
+    ":(exclude,glob).netrc",
+    ":(exclude,glob)**/.netrc",
+    ":(exclude,glob)byok-secrets.json",
+    ":(exclude,glob)**/byok-secrets.json",
+)
+
 MAX_READ_LINES = 400
 MAX_READ_CHARS = 32_000
 MAX_READ_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per read_file target
@@ -62,7 +94,7 @@ MAX_SEARCH_FILE_BYTES = 512_000
 MAX_SEARCH_FILES = 2_000
 MAX_SEARCH_TOTAL_BYTES = 25 * 1024 * 1024  # 25 MiB per search call
 MAX_SEARCH_SECONDS = 8.0
-MAX_REGEX_LENGTH = 200
+DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 
 
 READONLY_TOOL_SPECS: list[dict[str, Any]] = [
@@ -118,7 +150,7 @@ READONLY_TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "search_code",
         "description": (
-            "Search for a substring (or optional regex) across text files in the workspace. "
+            "Search for a literal text substring across text files in the workspace. "
             "Use this to find callers, symbol definitions, imports, or similar patterns."
         ),
         "parameters": {
@@ -126,7 +158,7 @@ READONLY_TOOL_SPECS: list[dict[str, Any]] = [
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search text (literal substring by default, or regex when use_regex=true).",
+                    "description": "Literal text substring to search for.",
                 },
                 "subdir": {
                     "type": "string",
@@ -135,10 +167,6 @@ READONLY_TOOL_SPECS: list[dict[str, Any]] = [
                 "case_sensitive": {
                     "type": "boolean",
                     "description": "Whether search is case-sensitive (default: false).",
-                },
-                "use_regex": {
-                    "type": "boolean",
-                    "description": "Treat query as a regular expression (default: false).",
                 },
                 "max_results": {
                     "type": "integer",
@@ -151,8 +179,8 @@ READONLY_TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "git_diff",
         "description": (
-            "Inspect git diff scoped to the workspace directory. Useful to check uncommitted changes, "
-            "staged changes, or diff against a specific git ref."
+            "Inspect git diff scoped to the workspace directory (sensitive files excluded). "
+            "Useful to check uncommitted changes, staged changes, or diff against a specific git ref."
         ),
         "parameters": {
             "type": "object",
@@ -180,20 +208,9 @@ class WorkspaceSandboxError(ValueError):
     """Raised when a workspace path is invalid, unauthorized, or escapes the sandbox root."""
 
 
-def get_allowed_workspace_roots() -> list[Path]:
-    """Parse `CLIPROXY_ALLOWED_WORKSPACE_ROOTS` (os.pathsep-separated) into resolved Paths."""
-    raw = os.environ.get("CLIPROXY_ALLOWED_WORKSPACE_ROOTS", "").strip()
-    if not raw:
-        return []
-    roots: list[Path] = []
-    for entry in raw.split(os.pathsep):
-        cleaned = entry.strip()
-        if not cleaned:
-            continue
-        p = Path(cleaned).expanduser().resolve()
-        if p.is_dir():
-            roots.append(p)
-    return roots
+def allow_sensitive_files() -> bool:
+    raw = os.environ.get("CLIPROXY_ALLOW_SENSITIVE_FILES", "false").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def is_path_within(path: Path, parent: Path) -> bool:
@@ -217,10 +234,42 @@ def is_forbidden_root_dir(resolved: Path) -> bool:
     return False
 
 
+def get_allowed_workspace_roots() -> list[Path] | None:
+    """Parse `CLIPROXY_ALLOWED_WORKSPACE_ROOTS` (fail-closed when set).
+
+    Returns:
+        - `None` if `CLIPROXY_ALLOWED_WORKSPACE_ROOTS` is unset or empty.
+        - Non-empty list of valid resolved directories if configured.
+    Raises:
+        WorkspaceSandboxError if the env var is set but resolves to zero valid directories.
+    """
+    raw = os.environ.get("CLIPROXY_ALLOWED_WORKSPACE_ROOTS")
+    if raw is None or not raw.strip():
+        return None
+
+    roots: list[Path] = []
+    invalid_entries: list[str] = []
+    for entry in raw.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned).expanduser().resolve()
+        if not p.is_dir() or is_forbidden_root_dir(p):
+            invalid_entries.append(cleaned)
+            continue
+        roots.append(p)
+
+    if not roots:
+        raise WorkspaceSandboxError(
+            "CLIPROXY_ALLOWED_WORKSPACE_ROOTS is configured but contains no valid directories "
+            f"(invalid entries: {invalid_entries!r}). Failing closed."
+        )
+    return roots
+
+
 def is_sensitive_file(path: Path) -> bool:
     """Return True if `path` matches common secret/credential filenames (unless opted in)."""
-    allow_raw = os.environ.get("CLIPROXY_ALLOW_SENSITIVE_FILES", "false").strip().lower()
-    if allow_raw in {"1", "true", "yes", "on"}:
+    if allow_sensitive_files():
         return False
 
     name = path.name.lower()
@@ -235,6 +284,57 @@ def is_sensitive_file(path: Path) -> bool:
     return False
 
 
+def _filter_sensitive_git_diff(diff_text: str) -> str:
+    """Remove diff sections belonging to sensitive files (e.g. tracked `.env.local`)."""
+    if allow_sensitive_files() or not diff_text or diff_text.startswith("("):
+        return diff_text
+
+    sections: list[str] = []
+    current_lines: list[str] = []
+    skip_current = False
+
+    def _check_header(header_line: str) -> bool:
+        # Format: diff --git a/<path> b/<path>
+        parts = header_line.split(" ")
+        for token in parts[2:]:
+            cleaned = token.strip().strip('"')
+            if cleaned.startswith(("a/", "b/")):
+                cleaned = cleaned[2:]
+            if cleaned and is_sensitive_file(Path(cleaned)):
+                return True
+        return False
+
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            if current_lines and not skip_current:
+                sections.append("\n".join(current_lines))
+            current_lines = [line]
+            skip_current = _check_header(line)
+        else:
+            current_lines.append(line)
+
+    if current_lines and not skip_current:
+        sections.append("\n".join(current_lines))
+
+    return "\n".join(sections).strip() or "(no output)"
+
+
+def _filter_sensitive_git_status(status_text: str) -> str:
+    """Remove sensitive file entries from `git status --short` output."""
+    if allow_sensitive_files() or not status_text or status_text.startswith("("):
+        return status_text
+
+    kept: list[str] = []
+    for line in status_text.splitlines():
+        parts = line.strip().split(None, 1)
+        path_part = parts[1].strip() if len(parts) == 2 else ""
+        candidates = [p.strip().strip('"') for p in path_part.split("->")]
+        if any(c and is_sensitive_file(Path(c)) for c in candidates):
+            continue
+        kept.append(line)
+    return "\n".join(kept).rstrip() or "(no output)"
+
+
 class WorkspaceSandbox:
     """Read-only file and git inspector locked to a single authorized workspace root directory."""
 
@@ -247,11 +347,16 @@ class WorkspaceSandbox:
                 f"Access denied: refusing to mount filesystem root or home directory ({resolved})."
             )
 
-        effective_allowed = allowed_roots if allowed_roots is not None else get_allowed_workspace_roots()
-        if effective_allowed and not any(is_path_within(resolved, allowed) for allowed in effective_allowed):
-            raise WorkspaceSandboxError(
-                f"Access denied: workspace {resolved} is outside CLIPROXY_ALLOWED_WORKSPACE_ROOTS."
-            )
+        effective_allowed = (
+            allowed_roots if allowed_roots is not None else get_allowed_workspace_roots()
+        )
+        if effective_allowed is not None:
+            if not effective_allowed or not any(
+                is_path_within(resolved, allowed) for allowed in effective_allowed
+            ):
+                raise WorkspaceSandboxError(
+                    f"Access denied: workspace {resolved} is outside CLIPROXY_ALLOWED_WORKSPACE_ROOTS."
+                )
         self.root = resolved
 
     def _resolve_safe(self, rel_path: str, *, allow_sensitive: bool = False) -> Path:
@@ -367,11 +472,13 @@ class WorkspaceSandbox:
                     if line_no < start:
                         continue
                     if line_no > requested_end:
-                        # Continue counting lines quickly only for reasonably sized files
                         continue
                     cleaned = raw_line.rstrip("\r\n")
                     formatted = f"{line_no}: {cleaned}"
-                    if char_count + len(formatted) + 1 > MAX_READ_CHARS:
+                    remaining = MAX_READ_CHARS - char_count
+                    if len(formatted) + 1 > remaining:
+                        if remaining > 20:
+                            selected.append(formatted[: remaining - 1])
                         truncated_by_chars = True
                         break
                     selected.append(formatted)
@@ -396,9 +503,9 @@ class WorkspaceSandbox:
         query: str,
         subdir: str = "",
         case_sensitive: bool = False,
-        use_regex: bool = False,
         max_results: int = 50,
     ) -> str:
+        """Linear-time literal substring search (safe against ReDoS and symlinks)."""
         if not query or not query.strip():
             return "Error: query cannot be empty."
 
@@ -406,23 +513,7 @@ class WorkspaceSandbox:
         if not base.is_dir():
             return f"Error: directory not found: {subdir or '.'}"
 
-        flags = 0 if case_sensitive else re.IGNORECASE
-        if use_regex:
-            if len(query) > MAX_REGEX_LENGTH:
-                return f"Error: regex query exceeds {MAX_REGEX_LENGTH} character limit."
-            try:
-                pattern = re.compile(query, flags)
-            except re.error as exc:
-                return f"Error: invalid regex pattern: {exc}"
-            matcher = lambda line: pattern.search(line) is not None  # noqa: E731
-        else:
-            needle = query if case_sensitive else query.lower()
-            matcher = (  # noqa: E731
-                (lambda line: needle in line)
-                if case_sensitive
-                else (lambda line: needle in line.lower())
-            )
-
+        needle = query if case_sensitive else query.lower()
         cap = max(1, min(int(max_results or 50), 200))
         matches: list[str] = []
         truncated = False
@@ -469,7 +560,8 @@ class WorkspaceSandbox:
 
                 rel = self._to_rel(target)
                 for line_no, line in enumerate(text.splitlines(), start=1):
-                    if matcher(line):
+                    haystack = line if case_sensitive else line.lower()
+                    if needle in haystack:
                         if len(matches) >= cap:
                             truncated = True
                             break
@@ -493,7 +585,8 @@ class WorkspaceSandbox:
         return output
 
     def git_status(self) -> str:
-        return self._run_git(["status", "--short", "--", "."])
+        raw = self._run_git(["status", "--short", "--", "."])
+        return _filter_sensitive_git_status(raw)
 
     def git_diff(
         self,
@@ -510,23 +603,36 @@ class WorkspaceSandbox:
                 return "Error: invalid git ref."
             args.append(cleaned_ref)
 
+        pathspecs: list[str] = []
         if paths:
-            safe_paths = [
-                self._to_rel(self._resolve_safe(p, allow_sensitive=True))
-                for p in paths
-                if p and p.strip()
-            ]
-            if safe_paths:
-                args.append("--")
-                args.extend(safe_paths)
-            else:
-                args.extend(["--", "."])
+            for p in paths:
+                if not p or not p.strip():
+                    continue
+                # Enforce sensitive-file policy on explicit git_diff paths too!
+                safe = self._resolve_safe(p, allow_sensitive=False)
+                rel = self._to_rel(safe)
+                pathspecs.append(f":(literal){rel}")
+
+        args.append("--")
+        if pathspecs:
+            args.extend(pathspecs)
         else:
-            args.extend(["--", "."])
+            args.append(".")
 
-        return self._run_git(args, max_chars=MAX_DIFF_CHARS)
+        if not allow_sensitive_files():
+            args.extend(GIT_SENSITIVE_EXCLUDES)
 
-    def _run_git(self, args: list[str], *, max_chars: int = MAX_DIFF_CHARS) -> str:
+        raw = self._run_git(args, max_chars=MAX_DIFF_CHARS)
+        return _filter_sensitive_git_diff(raw)
+
+    def _run_git(
+        self,
+        args: list[str],
+        *,
+        max_chars: int = MAX_DIFF_CHARS,
+        timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+    ) -> str:
+        """Run git with concurrent stdout/stderr draining, hard wall-clock timeout, and byte cap."""
         try:
             proc = subprocess.Popen(
                 ["git", *args],
@@ -540,44 +646,91 @@ class WorkspaceSandbox:
             return f"(git error: {exc})"
 
         assert proc.stdout is not None and proc.stderr is not None
-        max_bytes = max_chars * 4  # generous UTF-8 byte ceiling
-        chunks: list[bytes] = []
-        total_bytes = 0
-        truncated = False
-        deadline = time.monotonic() + 15.0
+        max_bytes = max_chars * 4
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        state = {"truncated": False}
 
+        def _drain_stdout() -> None:
+            total = 0
+            try:
+                while True:
+                    block = proc.stdout.read(8192)
+                    if not block:
+                        break
+                    if total + len(block) > max_bytes:
+                        remaining = max(0, max_bytes - total)
+                        if remaining:
+                            stdout_chunks.append(block[:remaining])
+                        state["truncated"] = True
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        break
+                    stdout_chunks.append(block)
+                    total += len(block)
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+        def _drain_stderr() -> None:
+            total = 0
+            stderr_cap = 8192
+            try:
+                while True:
+                    block = proc.stderr.read(4096)
+                    if not block:
+                        break
+                    if total < stderr_cap:
+                        stderr_chunks.append(block[: stderr_cap - total])
+                        total += len(block)
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain_stdout, daemon=True)
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timed_out = False
         try:
-            while True:
-                if time.monotonic() > deadline:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                    return "(git command timed out)"
-                block = proc.stdout.read(8192)
-                if not block:
-                    break
-                if total_bytes + len(block) > max_bytes:
-                    remaining = max(0, max_bytes - total_bytes)
-                    if remaining:
-                        chunks.append(block[:remaining])
-                    truncated = True
-                    proc.kill()
-                    break
-                chunks.append(block)
-                total_bytes += len(block)
-            stderr_bytes = proc.stderr.read(4096)
-            rc = proc.wait(timeout=5)
+            rc = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            return "(git command timed out)"
-        finally:
-            proc.stdout.close()
-            proc.stderr.close()
+            timed_out = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            rc = -1
 
-        stdout_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
-        if not truncated and rc != 0:
-            err = stderr_bytes.decode("utf-8", errors="replace").strip() or f"exit code {rc}"
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+        if timed_out:
+            return "(git command timed out)"
+
+        stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace").rstrip()
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+
+        if not state["truncated"] and rc != 0:
+            err = stderr_text or f"exit code {rc}"
             return f"(git failed: {err})"
 
+        truncated = state["truncated"]
         if len(stdout_text) > max_chars:
             stdout_text = stdout_text[:max_chars]
             truncated = True
@@ -605,7 +758,6 @@ class WorkspaceSandbox:
                     query=str(arguments["query"]),
                     subdir=str(arguments.get("subdir") or ""),
                     case_sensitive=bool(arguments.get("case_sensitive", False)),
-                    use_regex=bool(arguments.get("use_regex", False)),
                     max_results=int(arguments.get("max_results") or 50),
                 )
             if name == "git_diff":

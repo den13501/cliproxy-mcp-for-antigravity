@@ -1,26 +1,38 @@
-"""Image validation, safe output persistence (Plan A), and hash-verified session registry."""
+"""Image validation, safe atomic output persistence (Plan A), and thread-safe SHA-256 registry."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import os
+import tempfile
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from cliproxy_mcp.client import CLIProxyError, ImageGenerationResponse
+from cliproxy_mcp.client import (
+    MAX_SINGLE_IMAGE_BYTES,
+    MAX_TOTAL_IMAGE_BYTES,
+    CLIProxyError,
+    ImageGenerationResponse,
+    detect_image_mime,
+)
 from cliproxy_mcp.workspace import (
+    WorkspaceSandboxError,
     get_allowed_workspace_roots,
     is_forbidden_root_dir,
     is_path_within,
 )
 
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+EXT_BY_MIME: dict[str, set[str]] = {
+    "image/png": {".png"},
+    "image/jpeg": {".jpg", ".jpeg"},
+    "image/webp": {".webp"},
+}
 MAX_REFERENCE_IMAGES = 8
-MAX_SINGLE_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB
-MAX_TOTAL_IMAGE_BYTES = 40 * 1024 * 1024  # 40 MiB
 MAX_REGISTERED_IMAGES = 50
 
 
@@ -30,19 +42,6 @@ def default_image_dir() -> Path:
     if override:
         return Path(override).expanduser().resolve()
     return (Path.home() / ".gemini" / "config" / "cliproxy_images").resolve()
-
-
-def detect_image_mime(data: bytes) -> str | None:
-    """Verify actual image format from file magic bytes (PNG, JPEG, WebP)."""
-    if len(data) < 12:
-        return None
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return None
 
 
 def ext_for_mime(mime_type: str, fallback_format: str = "png") -> str:
@@ -58,13 +57,16 @@ def ext_for_mime(mime_type: str, fallback_format: str = "png") -> str:
 
 
 def _check_path_allowed_for_images(resolved: Path, *, allow_image_dir: bool = True) -> None:
-    """Validate path against CLIPROXY_ALLOWED_WORKSPACE_ROOTS (if configured) and forbidden roots."""
-    if is_forbidden_root_dir(resolved) or is_forbidden_root_dir(resolved.parent):
-        if resolved == resolved.parent:
-            raise CLIProxyError(f"Refusing to access filesystem root: {resolved}")
+    """Validate path against CLIPROXY_ALLOWED_WORKSPACE_ROOTS (fail-closed) and forbidden roots."""
+    if resolved == resolved.parent:
+        raise CLIProxyError(f"Refusing to access filesystem root: {resolved}")
 
-    allowed_roots = get_allowed_workspace_roots()
-    if not allowed_roots:
+    try:
+        allowed_roots = get_allowed_workspace_roots()
+    except WorkspaceSandboxError as exc:
+        raise CLIProxyError(str(exc)) from exc
+
+    if allowed_roots is None:
         return
 
     candidates = list(allowed_roots)
@@ -100,8 +102,12 @@ def validate_image_bytes(
     return mime
 
 
-def load_reference_files(image_paths: list[str]) -> list[tuple[str, bytes, str]]:
-    """Read and strictly validate 1..MAX_REFERENCE_IMAGES local reference images."""
+def load_reference_files(
+    image_paths: list[str],
+    *,
+    mask_path: str | None = None,
+) -> tuple[list[tuple[str, bytes, str]], tuple[str, bytes, str] | None]:
+    """Read and strictly validate reference images and optional PNG mask under one total budget."""
     if not image_paths:
         raise CLIProxyError("image_paths cannot be empty.")
     if len(image_paths) > MAX_REFERENCE_IMAGES:
@@ -109,12 +115,13 @@ def load_reference_files(image_paths: list[str]) -> list[tuple[str, bytes, str]]
             f"Too many reference images ({len(image_paths)}); maximum is {MAX_REFERENCE_IMAGES}."
         )
 
-    loaded: list[tuple[str, bytes, str]] = []
     total_bytes = 0
-    for raw_path in image_paths:
+
+    def _read_one(raw_path: str, *, require_png: bool = False) -> tuple[str, bytes, str]:
+        nonlocal total_bytes
         raw_p = Path(raw_path).expanduser()
         if raw_p.is_symlink():
-            raise CLIProxyError(f"Refusing symlink reference image: {raw_path}")
+            raise CLIProxyError(f"Refusing symlink image path: {raw_path}")
         resolved = raw_p.resolve()
         _check_path_allowed_for_images(resolved, allow_image_dir=True)
         if not resolved.is_file():
@@ -123,19 +130,28 @@ def load_reference_files(image_paths: list[str]) -> list[tuple[str, bytes, str]]
         fsize = resolved.stat().st_size
         if fsize > MAX_SINGLE_IMAGE_BYTES:
             raise CLIProxyError(
-                f"Reference image {raw_path!r} is {fsize / (1024 * 1024):.1f} MiB, "
+                f"Image {raw_path!r} is {fsize / (1024 * 1024):.1f} MiB, "
                 f"exceeding the {MAX_SINGLE_IMAGE_BYTES // (1024 * 1024)} MiB limit."
             )
         total_bytes += fsize
         if total_bytes > MAX_TOTAL_IMAGE_BYTES:
             raise CLIProxyError(
-                f"Total reference image payload exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB."
+                f"Total reference + mask image payload exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB."
             )
 
         data = resolved.read_bytes()
         mime = validate_image_bytes(resolved.name, data)
-        loaded.append((resolved.name, data, mime))
-    return loaded
+        if require_png and mime != "image/png":
+            raise CLIProxyError(
+                f"Mask {raw_path!r} must be a PNG image (detected {mime})."
+            )
+        return (resolved.name, data, mime)
+
+    loaded = [_read_one(p) for p in image_paths]
+    mask_tuple: tuple[str, bytes, str] | None = None
+    if mask_path and mask_path.strip():
+        mask_tuple = _read_one(mask_path, require_png=True)
+    return loaded, mask_tuple
 
 
 def decode_data_url_image(name: str, data_url: str) -> tuple[str, bytes, str]:
@@ -148,7 +164,6 @@ def decode_data_url_image(name: str, data_url: str) -> tuple[str, bytes, str]:
             raise CLIProxyError(f"Invalid data URL for reference image {name!r}.")
         b64_part = body
 
-    # Quick pre-check before allocating full decoded bytes (base64 is ~4/3 of binary size)
     max_b64_len = int(MAX_SINGLE_IMAGE_BYTES * 4 / 3) + 64
     if len(b64_part) > max_b64_len:
         raise CLIProxyError(
@@ -167,6 +182,7 @@ def decode_data_url_image(name: str, data_url: str) -> tuple[str, bytes, str]:
 def _resolve_output_target(
     *,
     output_path: str | None,
+    detected_mime: str,
     ext: str,
     timestamp: str,
     image_id: str,
@@ -174,11 +190,10 @@ def _resolve_output_target(
     total: int,
     overwrite: bool,
 ) -> Path:
-    """Resolve and validate an output path under Plan A rules."""
+    """Resolve and validate an output path under Plan A rules (without creating files yet)."""
     if not output_path or not output_path.strip():
         suffix = f"_{index}" if total > 1 else ""
         base_dir = default_image_dir()
-        base_dir.mkdir(parents=True, exist_ok=True)
         return (base_dir / f"{timestamp}_{image_id}{suffix}{ext}").resolve()
 
     raw_str = output_path.strip()
@@ -190,16 +205,23 @@ def _resolve_output_target(
         if is_forbidden_root_dir(target_dir):
             raise CLIProxyError(f"Refusing to write images directly into {target_dir}.")
         _check_path_allowed_for_images(target_dir, allow_image_dir=True)
-        target_dir.mkdir(parents=True, exist_ok=True)
         return (target_dir / f"{timestamp}_{image_id}{ext}").resolve()
 
     if not raw_target.suffix:
         raw_target = raw_target.with_suffix(ext)
-    elif raw_target.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
-        raise CLIProxyError(
-            f"Refusing non-image output extension {raw_target.suffix!r}. "
-            f"Allowed extensions: {', '.join(sorted(ALLOWED_IMAGE_EXTENSIONS))}."
-        )
+    else:
+        chosen_ext = raw_target.suffix.lower()
+        if chosen_ext not in ALLOWED_IMAGE_EXTENSIONS:
+            raise CLIProxyError(
+                f"Refusing non-image output extension {raw_target.suffix!r}. "
+                f"Allowed extensions: {', '.join(sorted(ALLOWED_IMAGE_EXTENSIONS))}."
+            )
+        valid_exts_for_mime = EXT_BY_MIME.get(detected_mime, ALLOWED_IMAGE_EXTENSIONS)
+        if chosen_ext not in valid_exts_for_mime:
+            raise CLIProxyError(
+                f"Output extension {chosen_ext!r} does not match generated image format "
+                f"({detected_mime}, expected {'/'.join(sorted(valid_exts_for_mime))})."
+            )
 
     if total > 1:
         raw_target = raw_target.with_name(f"{raw_target.stem}_{index}{raw_target.suffix}")
@@ -219,16 +241,52 @@ def _resolve_output_target(
             "Pass overwrite=True to replace it or choose a different output_path."
         )
 
-    parent_resolved.mkdir(parents=True, exist_ok=True)
     return candidate
 
 
+def _write_bytes_safely(target: Path, data: bytes, *, overwrite: bool) -> None:
+    """Write image bytes safely: exclusive create when overwrite=False, atomic replace when True."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not overwrite:
+        try:
+            with target.open("xb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except FileExistsError as exc:
+            raise CLIProxyError(
+                f"Output file already exists: {target}. "
+                "Pass overwrite=True to replace it or choose a different output_path."
+            ) from exc
+        return
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.stem}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 class ImageRegistry:
-    """Session-scoped registry of generated images with SHA-256 integrity verification."""
+    """Thread-safe session-scoped registry of generated images with SHA-256 verification."""
 
     def __init__(self, max_entries: int = MAX_REGISTERED_IMAGES) -> None:
         self._max_entries = max_entries
         self._records: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
 
     def save_and_register(
         self,
@@ -239,17 +297,26 @@ class ImageRegistry:
         overwrite: bool = False,
         elapsed: float = 0.0,
     ) -> list[dict[str, Any]]:
-        saved_items: list[dict[str, Any]] = []
         total = len(resp.images)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
+        # Phase 1: pre-validate entire batch before writing any file to disk
+        planned: list[tuple[str, Path, bytes, str, Any]] = []
+        total_batch_bytes = 0
+        seen_targets: set[Path] = set()
+
         for idx, img in enumerate(resp.images, start=1):
             detected_mime = validate_image_bytes(f"generated_{idx}", img.data)
+            total_batch_bytes += len(img.data)
+            if total_batch_bytes > MAX_TOTAL_IMAGE_BYTES:
+                raise CLIProxyError(
+                    f"Total generated image batch exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB."
+                )
             ext = ext_for_mime(detected_mime, resp.output_format)
             image_id = uuid.uuid4().hex[:10]
-
             target = _resolve_output_target(
                 output_path=output_path,
+                detected_mime=detected_mime,
                 ext=ext,
                 timestamp=timestamp,
                 image_id=image_id,
@@ -257,60 +324,78 @@ class ImageRegistry:
                 total=total,
                 overwrite=overwrite,
             )
+            if target in seen_targets:
+                raise CLIProxyError(f"Duplicate output target in batch: {target}")
+            seen_targets.add(target)
+            planned.append((image_id, target, img.data, detected_mime, img))
 
-            mode = "wb" if overwrite else "xb"
-            try:
-                with target.open(mode) as fh:
-                    fh.write(img.data)
-            except FileExistsError as exc:
-                raise CLIProxyError(
-                    f"Output file already exists: {target}. "
-                    "Pass overwrite=True to replace it or choose a different output_path."
-                ) from exc
+        # Phase 2: write all files (rollback newly created files if a later write fails)
+        written_new_files: list[Path] = []
+        new_records: list[dict[str, Any]] = []
+        try:
+            for image_id, target, data, detected_mime, img in planned:
+                existed_before = target.exists()
+                _write_bytes_safely(target, data, overwrite=overwrite)
+                if not existed_before:
+                    written_new_files.append(target)
+                digest = hashlib.sha256(data).hexdigest()
+                new_records.append(
+                    {
+                        "image_id": image_id,
+                        "path": str(target),
+                        "mime_type": detected_mime,
+                        "bytes": len(data),
+                        "sha256": digest,
+                        "model": resp.model,
+                        "size": resp.size,
+                        "quality": resp.quality,
+                        "background": resp.background,
+                        "elapsed": round(elapsed, 2),
+                        "prompt": prompt,
+                        "revised_prompt": img.revised_prompt,
+                    }
+                )
+        except Exception:
+            for created_path in written_new_files:
+                try:
+                    created_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
-            digest = hashlib.sha256(img.data).hexdigest()
-            record = {
-                "image_id": image_id,
-                "path": str(target),
-                "mime_type": detected_mime,
-                "bytes": len(img.data),
-                "sha256": digest,
-                "model": resp.model,
-                "size": resp.size,
-                "quality": resp.quality,
-                "background": resp.background,
-                "elapsed": round(elapsed, 2),
-                "prompt": prompt,
-                "revised_prompt": img.revised_prompt,
-            }
-            self._records[image_id] = record
+        # Phase 3: atomically commit all records to the registry under lock
+        with self._lock:
+            for rec in new_records:
+                self._records[rec["image_id"]] = rec
             while len(self._records) > self._max_entries:
                 oldest = next(iter(self._records))
                 self._records.pop(oldest, None)
 
-            saved_items.append(self._public_record(record))
-
-        return saved_items
+        return [self._public_record(rec) for rec in new_records]
 
     @staticmethod
     def _public_record(record: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in record.items() if k != "sha256"}
 
     def recent(self, limit: int = 12) -> list[dict[str, Any]]:
-        return [self._public_record(r) for r in reversed(list(self._records.values()))][:limit]
+        with self._lock:
+            values = list(self._records.values())
+        return [self._public_record(r) for r in reversed(values)][:limit]
 
     def read_verified_bytes(self, image_id: str) -> tuple[Path, bytes, str]:
         """Read bytes for `image_id` after verifying disk file matches recorded SHA-256."""
-        rec = self._records.get(image_id.strip())
-        if rec is None:
+        with self._lock:
+            rec = self._records.get(image_id.strip())
+            rec_copy = dict(rec) if rec is not None else None
+        if rec_copy is None:
             raise CLIProxyError(f"Image not found in session registry: {image_id!r}")
-        p = Path(rec["path"])
+        p = Path(rec_copy["path"])
         if p.is_symlink() or not p.is_file():
             raise CLIProxyError(f"Image file missing or invalid on disk: {p}")
         if p.stat().st_size > MAX_SINGLE_IMAGE_BYTES:
             raise CLIProxyError(f"Image file on disk exceeds size limit: {p}")
         data = p.read_bytes()
-        if hashlib.sha256(data).hexdigest() != rec["sha256"]:
+        if hashlib.sha256(data).hexdigest() != rec_copy["sha256"]:
             raise CLIProxyError(
                 f"Image {image_id!r} on disk was modified or overwritten since generation; "
                 "refusing to serve stale preview."

@@ -17,7 +17,37 @@ from urllib.parse import urlparse
 
 import httpx
 
-MAX_DOWNLOAD_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MiB cap for image payloads
+MAX_SINGLE_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB per image (unified across client & registry)
+MAX_TOTAL_IMAGE_BYTES = 40 * 1024 * 1024  # 40 MiB total per image request/response batch
+MAX_IMAGE_JSON_RESPONSE_BYTES = int(MAX_TOTAL_IMAGE_BYTES * 4 / 3) + 2 * 1024 * 1024
+MAX_ERROR_BODY_BYTES = 4096
+
+
+def detect_image_mime(data: bytes) -> str | None:
+    """Verify actual image format from file magic bytes (PNG, JPEG, WebP)."""
+    if len(data) < 12:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _extract_origin(url: str) -> tuple[str, str, int] | None:
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, parsed.hostname.lower(), port)
 
 ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {
     "low": 2048,
@@ -1462,13 +1492,21 @@ class CLIProxyClient:
             payload["output_format"] = fmt
 
         async with self._build_client() as client:
-            resp = await client.post(
+            async with client.stream(
+                "POST",
                 "/images/generations",
                 headers=self._openai_headers(),
                 json=payload,
-            )
-            self._raise_for_status(resp)
-            data = resp.json()
+            ) as resp:
+                if not resp.is_success:
+                    err_text = await self._read_capped_error(resp)
+                    raise CLIProxyError(f"CLIProxy HTTP {resp.status_code}: {err_text}")
+                raw_json = await self._read_capped_bytes(
+                    resp,
+                    MAX_IMAGE_JSON_RESPONSE_BYTES,
+                    label="Image API response",
+                )
+            data = json.loads(raw_json)
             return await self._parse_image_response(client, data, fallback_model=target_model, default_format=fmt)
 
     async def edit_image(
@@ -1526,55 +1564,94 @@ class CLIProxyClient:
             return files_list
 
         async with self._build_client() as client:
-            resp = await client.post(
-                "/images/edits",
-                headers=self._auth_only_headers(),
-                data=form_data,
-                files=_build_files("image[]"),
-            )
-            if resp.status_code == 400 and len(reference_images) == 1:
-                # Fallback for proxies expecting singular `image` field instead of `image[]`
-                resp = await client.post(
+            field_attempts = ["image[]", "image"] if len(reference_images) == 1 else ["image[]"]
+            raw_json: bytes | None = None
+            for idx, field_name in enumerate(field_attempts):
+                async with client.stream(
+                    "POST",
                     "/images/edits",
                     headers=self._auth_only_headers(),
                     data=form_data,
-                    files=_build_files("image"),
-                )
-            self._raise_for_status(resp)
-            data = resp.json()
+                    files=_build_files(field_name),
+                ) as resp:
+                    if not resp.is_success:
+                        if resp.status_code == 400 and idx + 1 < len(field_attempts):
+                            continue
+                        err_text = await self._read_capped_error(resp)
+                        raise CLIProxyError(f"CLIProxy HTTP {resp.status_code}: {err_text}")
+                    raw_json = await self._read_capped_bytes(
+                        resp,
+                        MAX_IMAGE_JSON_RESPONSE_BYTES,
+                        label="Image edit API response",
+                    )
+                    break
+
+            assert raw_json is not None
+            data = json.loads(raw_json)
             return await self._parse_image_response(client, data, fallback_model=target_model, default_format=fmt)
 
     @staticmethod
-    def _detect_magic_image_mime(data: bytes) -> str | None:
-        if len(data) < 12:
-            return None
-        if data.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png"
-        if data.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg"
-        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-            return "image/webp"
-        return None
+    async def _read_capped_bytes(resp: httpx.Response, limit: int, *, label: str) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > limit:
+                raise CLIProxyError(
+                    f"{label} exceeds {limit // (1024 * 1024)} MiB size limit."
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    @staticmethod
+    async def _read_capped_error(resp: httpx.Response, limit: int = MAX_ERROR_BODY_BYTES) -> str:
+        chunks: list[bytes] = []
+        total = 0
+        truncated = False
+        async for chunk in resp.aiter_bytes():
+            if total + len(chunk) > limit:
+                remaining = max(0, limit - total)
+                if remaining:
+                    chunks.append(chunk[:remaining])
+                truncated = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if len(text) > 1000:
+            text = text[:1000]
+            truncated = True
+        return f"{text}... (truncated)" if truncated else text
 
     def _validate_image_download_url(self, url: str) -> None:
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        target_origin = _extract_origin(url)
+        if target_origin is None:
             raise CLIProxyError(f"Refusing untrusted image download URL: {url!r}")
 
-        target_host = parsed.hostname.lower()
-        proxy_host = (urlparse(self.config.base_url).hostname or "").lower()
-        allowed_hosts = {proxy_host} if proxy_host else set()
+        allowed_origins: set[tuple[str, str, int]] = set()
+        proxy_origin = _extract_origin(self.config.base_url)
+        if proxy_origin is not None:
+            allowed_origins.add(proxy_origin)
 
         extra_raw = os.environ.get("CLIPROXY_ALLOWED_IMAGE_HOSTS", "").strip()
         for entry in extra_raw.split(","):
-            host = entry.strip().lower()
-            if host:
-                allowed_hosts.add(host)
+            cleaned = entry.strip()
+            if not cleaned:
+                continue
+            if "://" in cleaned:
+                origin = _extract_origin(cleaned)
+                if origin is not None:
+                    allowed_origins.add(origin)
+            else:
+                origin = _extract_origin(f"https://{cleaned}")
+                if origin is not None:
+                    allowed_origins.add(origin)
 
-        if target_host not in allowed_hosts:
+        if target_origin not in allowed_origins:
+            scheme, host, port = target_origin
             raise CLIProxyError(
-                f"Refusing to download image from untrusted host {target_host!r}. "
-                "Add the host to CLIPROXY_ALLOWED_IMAGE_HOSTS if you trust it."
+                f"Refusing to download image from untrusted origin {scheme}://{host}:{port}. "
+                "Add the trusted origin to CLIPROXY_ALLOWED_IMAGE_HOSTS if you trust it."
             )
 
     async def _download_trusted_image(
@@ -1589,21 +1666,16 @@ class CLIProxyClient:
                     f"Refusing redirect ({dl.status_code}) while downloading upstream image URL."
                 )
             if not dl.is_success:
-                body = (await dl.aread()).decode("utf-8", errors="replace").strip()[:500]
+                body = await self._read_capped_error(dl, limit=MAX_ERROR_BODY_BYTES)
                 raise CLIProxyError(f"Image download HTTP {dl.status_code}: {body}")
 
-            chunks: list[bytes] = []
-            total = 0
-            async for chunk in dl.aiter_bytes():
-                total += len(chunk)
-                if total > MAX_DOWNLOAD_IMAGE_BYTES:
-                    raise CLIProxyError(
-                        f"Downloaded image exceeds {MAX_DOWNLOAD_IMAGE_BYTES // (1024 * 1024)} MiB limit."
-                    )
-                chunks.append(chunk)
-            raw_bytes = b"".join(chunks)
+            raw_bytes = await self._read_capped_bytes(
+                dl,
+                MAX_SINGLE_IMAGE_BYTES,
+                label="Downloaded image",
+            )
 
-        detected = self._detect_magic_image_mime(raw_bytes)
+        detected = detect_image_mime(raw_bytes)
         if detected is None:
             raise CLIProxyError("Downloaded upstream URL did not return a valid PNG, JPEG, or WebP image.")
         return raw_bytes, detected
@@ -1623,23 +1695,26 @@ class CLIProxyClient:
         resolved_format = str(data.get("output_format") or default_format or "png").lower()
         if resolved_format == "jpg":
             resolved_format = "jpeg"
-        default_mime = self._format_to_mime(resolved_format)
-        max_b64_len = int(MAX_DOWNLOAD_IMAGE_BYTES * 4 / 3) + 128
+        max_b64_len = int(MAX_SINGLE_IMAGE_BYTES * 4 / 3) + 128
 
         images: list[GeneratedImage] = []
+        total_image_bytes = 0
         for item in raw_items:
             if not isinstance(item, dict):
                 continue
             b64 = item.get("b64_json")
             url = item.get("url")
-            mime = default_mime
             if isinstance(b64, str) and b64.strip():
                 if len(b64) > max_b64_len:
                     raise CLIProxyError(
-                        f"Generated image base64 exceeds {MAX_DOWNLOAD_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+                        f"Generated image base64 exceeds {MAX_SINGLE_IMAGE_BYTES // (1024 * 1024)} MiB limit."
                     )
                 raw_bytes = base64.b64decode(b64)
-                detected = self._detect_magic_image_mime(raw_bytes)
+                if len(raw_bytes) > MAX_SINGLE_IMAGE_BYTES:
+                    raise CLIProxyError(
+                        f"Generated image exceeds {MAX_SINGLE_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+                    )
+                detected = detect_image_mime(raw_bytes)
                 if detected is None:
                     raise CLIProxyError("Image API returned non-image b64_json payload.")
                 mime = detected
@@ -1647,6 +1722,12 @@ class CLIProxyClient:
                 raw_bytes, mime = await self._download_trusted_image(client, url.strip())
             else:
                 continue
+
+            total_image_bytes += len(raw_bytes)
+            if total_image_bytes > MAX_TOTAL_IMAGE_BYTES:
+                raise CLIProxyError(
+                    f"Total generated image batch exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+                )
 
             images.append(
                 GeneratedImage(

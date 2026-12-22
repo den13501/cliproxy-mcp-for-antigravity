@@ -160,7 +160,7 @@ async def test_image_rejects_untrusted_download_url() -> None:
         transport=httpx.MockTransport(handler),
     )
 
-    with pytest.raises(CLIProxyError, match="untrusted host"):
+    with pytest.raises(CLIProxyError, match="untrusted origin"):
         await client.generate_image("test")
 
 
@@ -299,3 +299,218 @@ def test_timeout_rejects_non_finite_and_non_positive(monkeypatch: pytest.MonkeyP
         monkeypatch.setenv("CLIPROXY_TIMEOUT", bad)
         with pytest.raises(CLIProxyError, match="finite positive number"):
             CLIProxyConfig.from_env()
+
+
+def test_allowed_workspace_roots_fail_closed_on_invalid_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_repo = tmp_path / "repo"
+    real_repo.mkdir()
+    missing = tmp_path / "does_not_exist_typo"
+    monkeypatch.setenv("CLIPROXY_ALLOWED_WORKSPACE_ROOTS", str(missing))
+
+    with pytest.raises(WorkspaceSandboxError, match="Failing closed"):
+        WorkspaceSandbox(real_repo)
+
+    img = tmp_path / "a.png"
+    img.write_bytes(TINY_PNG)
+    with pytest.raises(CLIProxyError, match="Failing closed"):
+        load_reference_files([str(img)])
+
+
+def test_git_diff_excludes_tracked_sensitive_files(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True, capture_output=True)
+
+    (repo / "app.py").write_text("v = 1\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=old\n", encoding="utf-8")
+    (repo / ".env.local").write_text("LOCAL_SECRET=old\n", encoding="utf-8")
+    (repo / ".env.example").write_text("EXAMPLE=old\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    (repo / "app.py").write_text("v = 2\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=super_secret_new\n", encoding="utf-8")
+    (repo / ".env.local").write_text("LOCAL_SECRET=local_secret_new\n", encoding="utf-8")
+    (repo / ".env.example").write_text("EXAMPLE=new_placeholder\n", encoding="utf-8")
+
+    sandbox = WorkspaceSandbox(repo, allowed_roots=[repo])
+    diff = sandbox.git_diff()
+    status = sandbox.git_status()
+
+    assert "app.py" in diff
+    assert "new_placeholder" in diff
+    assert "super_secret_new" not in diff
+    assert "local_secret_new" not in diff
+    assert ".env\n" not in status
+    assert ".env.local" not in status
+
+    with pytest.raises(WorkspaceSandboxError, match="sensitive file"):
+        sandbox.git_diff(paths=[".env"])
+
+
+def test_git_hard_timeout_even_when_silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sandbox = WorkspaceSandbox(tmp_path, allowed_roots=[tmp_path])
+
+    class SilentHangingProc:
+        def __init__(self, *args, **kwargs):
+            import io
+
+            self.killed = False
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired(cmd=["git"], timeout=timeout or 1)
+            return -9
+
+        def kill(self):
+            self.killed = True
+
+    monkeypatch.setattr(subprocess, "Popen", SilentHangingProc)
+    out = sandbox._run_git(["diff"], timeout_seconds=0.05)
+    assert out == "(git command timed out)"
+
+
+async def test_image_download_origin_port_and_redirect_rejected() -> None:
+    # Different port on same hostname must be rejected
+    def handler_diff_port(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"model": "gpt-image-2.6", "data": [{"url": "http://localhost:9999/img.png"}]},
+        )
+
+    client1 = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k"),
+        transport=httpx.MockTransport(handler_diff_port),
+    )
+    with pytest.raises(CLIProxyError, match="untrusted origin"):
+        await client1.generate_image("test")
+
+    # Redirect on trusted origin must be rejected
+    def handler_redirect(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/images/generations":
+            return httpx.Response(
+                200,
+                json={"model": "gpt-image-2.6", "data": [{"url": "http://localhost:8317/img.png"}]},
+            )
+        return httpx.Response(302, headers={"location": "http://169.254.169.254/secret"})
+
+    client2 = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k"),
+        transport=httpx.MockTransport(handler_redirect),
+    )
+    with pytest.raises(CLIProxyError, match="Refusing redirect"):
+        await client2.generate_image("test")
+
+
+def test_image_batch_prevalidation_ext_mismatch_and_mask_png(tmp_path: Path) -> None:
+    registry = ImageRegistry()
+
+    # Extension-MIME mismatch: PNG bytes saved as .jpg must be rejected
+    resp_png = ImageGenerationResponse(
+        model="gpt-image-2.6",
+        images=[GeneratedImage(data=TINY_PNG, mime_type="image/png")],
+    )
+    with pytest.raises(CLIProxyError, match="does not match generated image format"):
+        registry.save_and_register(resp_png, prompt="p", output_path=str(tmp_path / "wrong.jpg"))
+
+    # Multi-image batch where 2nd image is invalid must NOT leave 1st image written on disk
+    bad_batch = ImageGenerationResponse(
+        model="gpt-image-2.6",
+        images=[
+            GeneratedImage(data=TINY_PNG, mime_type="image/png"),
+            GeneratedImage(data=b"not-a-valid-image-payload", mime_type="image/png"),
+        ],
+    )
+    with pytest.raises(CLIProxyError, match="not a valid PNG"):
+        registry.save_and_register(bad_batch, prompt="p", output_path=str(tmp_path / "batch.png"))
+    assert not (tmp_path / "batch_1.png").exists()
+
+    # Mask must be PNG (JPEG mask must be rejected)
+    ref_png = tmp_path / "ref.png"
+    ref_png.write_bytes(TINY_PNG)
+    jpeg_mask = tmp_path / "mask.jpg"
+    jpeg_mask.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 16)
+    with pytest.raises(CLIProxyError, match="must be a PNG"):
+        load_reference_files([str(ref_png)], mask_path=str(jpeg_mask))
+
+
+async def test_manager_cancel_truly_cancels_sync_review_and_prunes_by_finished_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cliproxy_mcp import server
+    from cliproxy_mcp.jobs import _append_capped
+
+    # Exact capped buffer length
+    capped = _append_capped("a" * 50, "b" * 50, limit=60)
+    assert len(capped) <= 60
+
+    # Sync review cancelled via manager must cancel the real running task!
+    (tmp_path / "z.py").write_text("z = 1\n", encoding="utf-8")
+    monkeypatch.setenv("CLIPROXY_BASE_URL", "http://localhost:8317/v1")
+
+    started = asyncio.Event()
+    cancelled_inside = asyncio.Event()
+
+    async def hanging_chat(self, *args, **kwargs):
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled_inside.set()
+            raise
+
+    monkeypatch.setattr(CLIProxyClient, "agentic_chat", hanging_chat)
+    sync_task = asyncio.create_task(
+        server.review_code(workspace_dir=str(tmp_path), model="gpt-6.3-astra", include_git_diff=False)
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    running_job = server._review_jobs.list_jobs()[0]
+    assert running_job.status == "running"
+    server._review_jobs.cancel(running_job.job_id)
+
+    with pytest.raises(asyncio.CancelledError):
+        await sync_task
+    assert cancelled_inside.is_set()
+    assert running_job.status == "cancelled"
+
+    # Pruning must keep the most recently FINISHED jobs, not most recently created
+    mgr = ReviewJobManager(max_retained_finished=2, max_running=5)
+    long_job = mgr.register_sync(
+        model="m", protocol="openai", workspace_dir=str(tmp_path), explore_effort="low", final_effort="high", max_steps=2
+    )
+    short1 = mgr.register_sync(
+        model="m", protocol="openai", workspace_dir=str(tmp_path), explore_effort="low", final_effort="high", max_steps=2
+    )
+    short2 = mgr.register_sync(
+        model="m", protocol="openai", workspace_dir=str(tmp_path), explore_effort="low", final_effort="high", max_steps=2
+    )
+    short1.finish_success("s1")
+    await asyncio.sleep(0.01)
+    short2.finish_success("s2")
+    await asyncio.sleep(0.01)
+    long_job.finish_success("long")  # created first, finished LAST -> must NOT be evicted!
+
+    remaining_ids = {j.job_id for j in mgr.list_jobs(limit=10)}
+    assert long_job.job_id in remaining_ids
+    assert short2.job_id in remaining_ids
+    assert short1.job_id not in remaining_ids
+
+
+def test_preferences_non_utf8_and_long_line_read(tmp_path: Path) -> None:
+    bad_prefs = tmp_path / "bad_prefs.json"
+    bad_prefs.write_bytes(b"\xff\xfe\x00invalid-utf8")
+    assert PreferencesStore(bad_prefs).load().pinned_models == []
+
+    long_file = tmp_path / "long.txt"
+    long_file.write_text("X" * 40_000 + "\n", encoding="utf-8")
+    sandbox = WorkspaceSandbox(tmp_path, allowed_roots=[tmp_path])
+    out = sandbox.read_file("long.txt", start_line=1, end_line=1)
+    assert "1: XXXX" in out
+    assert "truncated by character limit" in out

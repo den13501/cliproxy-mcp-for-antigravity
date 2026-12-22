@@ -111,7 +111,7 @@ class PreferencesStore:
             return Preferences()
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return Preferences()
         return Preferences.from_dict(raw)
 

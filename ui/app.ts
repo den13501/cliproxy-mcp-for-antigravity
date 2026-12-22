@@ -132,6 +132,8 @@ let hasAutoSwitchedToMonitor = false;
 let prefsSaveTimer: number | null = null;
 let prefsSaveInFlight = false;
 let prefsSavePending = false;
+let prefsSaveRetries = 0;
+let prevJobStatuses = new Map<string, JobSummary["status"]>();
 
 let refImages: RefImageAttachment[] = [];
 let studioImages: GeneratedImageItem[] = [];
@@ -258,6 +260,7 @@ async function flushPreferencesSave(): Promise<void> {
     return;
   }
   prefsSaveInFlight = true;
+  let shouldRetry = false;
   try {
     do {
       prefsSavePending = false;
@@ -269,16 +272,36 @@ async function flushPreferencesSave(): Promise<void> {
       const { errorText } = extractToolPayload(res);
       if (errorText) {
         elStatusText.textContent = `偏好設定尚未儲存：${errorText}`;
+        if (prefsSavePending && prefsSaveRetries < 3) {
+          shouldRetry = true;
+        }
+        break;
       }
+      prefsSaveRetries = 0;
     } while (prefsSavePending);
   } catch (err) {
     elStatusText.textContent = `偏好設定尚未儲存：${err instanceof Error ? err.message : String(err)}`;
+    if (prefsSavePending && prefsSaveRetries < 3) {
+      shouldRetry = true;
+    }
   } finally {
     prefsSaveInFlight = false;
+    if (shouldRetry) {
+      prefsSaveRetries += 1;
+      prefsSavePending = false;
+      if (prefsSaveTimer !== null) {
+        window.clearTimeout(prefsSaveTimer);
+      }
+      prefsSaveTimer = window.setTimeout(() => {
+        prefsSaveTimer = null;
+        void flushPreferencesSave();
+      }, 600 * prefsSaveRetries);
+    }
   }
 }
 
 function persistPreferences(): void {
+  prefsSaveRetries = 0;
   if (prefsSaveTimer !== null) {
     window.clearTimeout(prefsSaveTimer);
   }
@@ -1297,7 +1320,7 @@ function renderJobs(jobs: JobSummary[]): void {
       actions.appendChild(btnCancel);
     }
 
-    const copySource = resultText || liveContent;
+    const copySource = job.status === "completed" ? resultText : liveContent;
     if (copySource || (job.status === "completed" && job.has_result)) {
       const btnCopy = document.createElement("button");
       btnCopy.type = "button";
@@ -1305,9 +1328,9 @@ function renderJobs(jobs: JobSummary[]): void {
       btnCopy.textContent = "複製報告";
       btnCopy.addEventListener("click", async () => {
         let textToCopy = copySource;
-        if (!textToCopy) {
+        if (!textToCopy && job.status === "completed") {
           const loaded = await fetchJobDetail(job.job_id);
-          textToCopy = loaded?.result_text || loaded?.live_content || "";
+          textToCopy = loaded?.result_text || "";
         }
         if (!textToCopy) return;
         try {
@@ -1328,7 +1351,7 @@ function renderJobs(jobs: JobSummary[]): void {
         btnAttach.addEventListener("click", async () => {
           btnAttach.disabled = true;
           try {
-            let textToAttach = copySource;
+            let textToAttach = resultText;
             if (!textToAttach) {
               const loaded = await fetchJobDetail(job.job_id);
               textToAttach = loaded?.result_text || "";
@@ -1395,6 +1418,16 @@ function applyJobsSnapshot(jobs: JobSummary[], revision?: number): void {
       jobDetailCache.delete(cachedId);
     }
   }
+  const nextStatuses = new Map<string, JobSummary["status"]>();
+  for (const j of jobs) {
+    nextStatuses.set(j.job_id, j.status);
+    const prev = prevJobStatuses.get(j.job_id);
+    if (prev && prev !== j.status) {
+      // Invalidate stale running detail cache when a job transitions to completed/failed/cancelled
+      jobDetailCache.delete(j.job_id);
+    }
+  }
+  prevJobStatuses = nextStatuses;
   renderJobs(jobs);
 }
 

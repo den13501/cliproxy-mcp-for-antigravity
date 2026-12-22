@@ -274,7 +274,7 @@ def _format_comparison_markdown(results: list[dict[str, Any]]) -> str:
 
 async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
     try:
-        prefs = _get_prefs_store().load()
+        prefs = await asyncio.to_thread(_get_prefs_store().load)
     except Exception:
         prefs = Preferences()
     jobs = [j.to_list_item_dict() for j in _review_jobs.list_jobs()]
@@ -1075,10 +1075,11 @@ async def edit_image(
         output_path: Optional image file path (.png/.jpg/.webp) or directory to save into.
         overwrite: Allow overwriting an existing file at `output_path` (default: false for safety).
     """
-    references = await asyncio.to_thread(load_reference_files, image_paths)
-    mask_tuple: tuple[str, bytes, str] | None = None
-    if mask_path and mask_path.strip():
-        mask_tuple = (await asyncio.to_thread(load_reference_files, [mask_path]))[0]
+    references, mask_tuple = await asyncio.to_thread(
+        load_reference_files,
+        image_paths,
+        mask_path=mask_path,
+    )
 
     client = _get_client()
     start = time.perf_counter()
