@@ -290,9 +290,14 @@ class ReviewJobManager:
         return self._jobs.get(job_id.strip())
 
     def list_jobs(self, limit: int = 10) -> list[ReviewJob]:
-        """Return running jobs first, then newest finished jobs."""
+        """Return running jobs first (newest created), then finished jobs (most recently finished)."""
         jobs = list(self._jobs.values())
-        jobs.sort(key=lambda j: (0 if j.status == "running" else 1, -j.created_at))
+        jobs.sort(
+            key=lambda j: (
+                0 if j.status == "running" else 1,
+                -(j.created_at if j.status == "running" else (j.finished_at if j.finished_at is not None else j.created_at)),
+            )
+        )
         return jobs[:limit]
 
     async def wait(self, job_id: str, wait_seconds: float = 90.0) -> ReviewJob | None:

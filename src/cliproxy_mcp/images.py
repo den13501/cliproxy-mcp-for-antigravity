@@ -194,6 +194,9 @@ def _resolve_output_target(
     if not output_path or not output_path.strip():
         suffix = f"_{index}" if total > 1 else ""
         base_dir = default_image_dir()
+        if is_forbidden_root_dir(base_dir):
+            raise CLIProxyError(f"Refusing to write images directly into {base_dir}.")
+        _check_path_allowed_for_images(base_dir, allow_image_dir=True)
         return (base_dir / f"{timestamp}_{image_id}{suffix}{ext}").resolve()
 
     raw_str = output_path.strip()
@@ -248,8 +251,10 @@ def _write_bytes_safely(target: Path, data: bytes, *, overwrite: bool) -> None:
     """Write image bytes safely: exclusive create when overwrite=False, atomic replace when True."""
     target.parent.mkdir(parents=True, exist_ok=True)
     if not overwrite:
+        created = False
         try:
             with target.open("xb") as fh:
+                created = True
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -258,6 +263,13 @@ def _write_bytes_safely(target: Path, data: bytes, *, overwrite: bool) -> None:
                 f"Output file already exists: {target}. "
                 "Pass overwrite=True to replace it or choose a different output_path."
             ) from exc
+        except Exception:
+            if created:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
         return
 
     fd, tmp_name = tempfile.mkstemp(
@@ -287,6 +299,7 @@ class ImageRegistry:
         self._max_entries = max_entries
         self._records: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
 
     def save_and_register(
         self,
@@ -300,76 +313,81 @@ class ImageRegistry:
         total = len(resp.images)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-        # Phase 1: pre-validate entire batch before writing any file to disk
-        planned: list[tuple[str, Path, bytes, str, Any]] = []
-        total_batch_bytes = 0
-        seen_targets: set[Path] = set()
+        # Serialize disk transaction + pre-validation so concurrent batches never race on paths/rollback
+        with self._io_lock:
+            # Phase 1: pre-validate entire batch before writing any file to disk
+            planned: list[tuple[str, Path, bytes, str, Any]] = []
+            total_batch_bytes = 0
+            seen_targets: set[Path] = set()
 
-        for idx, img in enumerate(resp.images, start=1):
-            detected_mime = validate_image_bytes(f"generated_{idx}", img.data)
-            total_batch_bytes += len(img.data)
-            if total_batch_bytes > MAX_TOTAL_IMAGE_BYTES:
-                raise CLIProxyError(
-                    f"Total generated image batch exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB."
+            for idx, img in enumerate(resp.images, start=1):
+                detected_mime = validate_image_bytes(f"generated_{idx}", img.data)
+                total_batch_bytes += len(img.data)
+                if total_batch_bytes > MAX_TOTAL_IMAGE_BYTES:
+                    raise CLIProxyError(
+                        f"Total generated image batch exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB."
+                    )
+                ext = ext_for_mime(detected_mime, resp.output_format)
+                image_id = uuid.uuid4().hex[:10]
+                target = _resolve_output_target(
+                    output_path=output_path,
+                    detected_mime=detected_mime,
+                    ext=ext,
+                    timestamp=timestamp,
+                    image_id=image_id,
+                    index=idx,
+                    total=total,
+                    overwrite=overwrite,
                 )
-            ext = ext_for_mime(detected_mime, resp.output_format)
-            image_id = uuid.uuid4().hex[:10]
-            target = _resolve_output_target(
-                output_path=output_path,
-                detected_mime=detected_mime,
-                ext=ext,
-                timestamp=timestamp,
-                image_id=image_id,
-                index=idx,
-                total=total,
-                overwrite=overwrite,
-            )
-            if target in seen_targets:
-                raise CLIProxyError(f"Duplicate output target in batch: {target}")
-            seen_targets.add(target)
-            planned.append((image_id, target, img.data, detected_mime, img))
+                if target in seen_targets:
+                    raise CLIProxyError(f"Duplicate output target in batch: {target}")
+                seen_targets.add(target)
+                planned.append((image_id, target, img.data, detected_mime, img))
 
-        # Phase 2: write all files (rollback newly created files if a later write fails)
-        written_new_files: list[Path] = []
-        new_records: list[dict[str, Any]] = []
-        try:
-            for image_id, target, data, detected_mime, img in planned:
-                existed_before = target.exists()
-                _write_bytes_safely(target, data, overwrite=overwrite)
-                if not existed_before:
-                    written_new_files.append(target)
-                digest = hashlib.sha256(data).hexdigest()
-                new_records.append(
-                    {
-                        "image_id": image_id,
-                        "path": str(target),
-                        "mime_type": detected_mime,
-                        "bytes": len(data),
-                        "sha256": digest,
-                        "model": resp.model,
-                        "size": resp.size,
-                        "quality": resp.quality,
-                        "background": resp.background,
-                        "elapsed": round(elapsed, 2),
-                        "prompt": prompt,
-                        "revised_prompt": img.revised_prompt,
-                    }
-                )
-        except Exception:
-            for created_path in written_new_files:
-                try:
-                    created_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            raise
+            # Phase 2: write all files (rollback only files matching this transaction's hash on error)
+            written_new_files: list[tuple[Path, str]] = []
+            new_records: list[dict[str, Any]] = []
+            try:
+                for image_id, target, data, detected_mime, img in planned:
+                    existed_before = target.exists()
+                    digest = hashlib.sha256(data).hexdigest()
+                    _write_bytes_safely(target, data, overwrite=overwrite)
+                    if not existed_before:
+                        written_new_files.append((target, digest))
+                    new_records.append(
+                        {
+                            "image_id": image_id,
+                            "path": str(target),
+                            "mime_type": detected_mime,
+                            "bytes": len(data),
+                            "sha256": digest,
+                            "model": resp.model,
+                            "size": resp.size,
+                            "quality": resp.quality,
+                            "background": resp.background,
+                            "elapsed": round(elapsed, 2),
+                            "prompt": prompt,
+                            "revised_prompt": img.revised_prompt,
+                        }
+                    )
+            except Exception:
+                for created_path, expected_digest in written_new_files:
+                    try:
+                        if created_path.is_file():
+                            actual = hashlib.sha256(created_path.read_bytes()).hexdigest()
+                            if actual == expected_digest:
+                                created_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
 
-        # Phase 3: atomically commit all records to the registry under lock
-        with self._lock:
-            for rec in new_records:
-                self._records[rec["image_id"]] = rec
-            while len(self._records) > self._max_entries:
-                oldest = next(iter(self._records))
-                self._records.pop(oldest, None)
+            # Phase 3: atomically commit all records to the registry under lock
+            with self._lock:
+                for rec in new_records:
+                    self._records[rec["image_id"]] = rec
+                while len(self._records) > self._max_entries:
+                    oldest = next(iter(self._records))
+                    self._records.pop(oldest, None)
 
         return [self._public_record(rec) for rec in new_records]
 

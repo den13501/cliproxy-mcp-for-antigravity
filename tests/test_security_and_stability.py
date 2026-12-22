@@ -514,3 +514,52 @@ def test_preferences_non_utf8_and_long_line_read(tmp_path: Path) -> None:
     out = sandbox.read_file("long.txt", start_line=1, end_line=1)
     assert "1: XXXX" in out
     assert "truncated by character limit" in out
+
+
+def test_combined_diff_filters_sensitive_files_and_fails_closed() -> None:
+    from cliproxy_mcp.workspace import _filter_sensitive_git_diff
+
+    combined = "\n".join(
+        [
+            "diff --cc .env.local",
+            "index 111,222..333",
+            "--- a/.env.local",
+            "+++ b/.env.local",
+            "++SECRET_CONFLICT=leaked",
+            "diff --combined src/app.py",
+            "+++ b/src/app.py",
+            "++SAFE_CODE=1",
+            "diff --unknown-format weird",
+            "+SHOULD_BE_DROPPED",
+        ]
+    )
+    filtered = _filter_sensitive_git_diff(combined)
+    assert "SECRET_CONFLICT" not in filtered
+    assert "SHOULD_BE_DROPPED" not in filtered
+    assert "SAFE_CODE=1" in filtered
+
+
+def test_default_image_dir_rejects_home_dir_and_list_jobs_orders_by_finished_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLIPROXY_IMAGE_DIR", str(Path.home()))
+    registry = ImageRegistry()
+    resp = ImageGenerationResponse(
+        model="gpt-image-2.6",
+        images=[GeneratedImage(data=TINY_PNG, mime_type="image/png")],
+    )
+    with pytest.raises(CLIProxyError, match="Refusing to write images directly"):
+        registry.save_and_register(resp, prompt="test")
+
+    # Verify list_jobs places most recently finished job first among finished jobs
+    mgr = ReviewJobManager(max_retained_finished=10, max_running=5)
+    j_old = mgr.register_sync(
+        model="m", protocol="openai", workspace_dir=str(tmp_path), explore_effort="low", final_effort="high", max_steps=1
+    )
+    j_new = mgr.register_sync(
+        model="m", protocol="openai", workspace_dir=str(tmp_path), explore_effort="low", final_effort="high", max_steps=1
+    )
+    j_new.finish_success("first_done")
+    j_old.finish_success("second_done")
+    ordered_ids = [j.job_id for j in mgr.list_jobs()]
+    assert ordered_ids[0] == j_old.job_id

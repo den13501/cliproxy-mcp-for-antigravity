@@ -285,7 +285,7 @@ def is_sensitive_file(path: Path) -> bool:
 
 
 def _filter_sensitive_git_diff(diff_text: str) -> str:
-    """Remove diff sections belonging to sensitive files (e.g. tracked `.env.local`)."""
+    """Remove diff sections belonging to sensitive files (supports --git, --cc, --combined; fail-closed)."""
     if allow_sensitive_files() or not diff_text or diff_text.startswith("("):
         return diff_text
 
@@ -294,18 +294,29 @@ def _filter_sensitive_git_diff(diff_text: str) -> str:
     skip_current = False
 
     def _check_header(header_line: str) -> bool:
-        # Format: diff --git a/<path> b/<path>
-        parts = header_line.split(" ")
-        for token in parts[2:]:
-            cleaned = token.strip().strip('"')
-            if cleaned.startswith(("a/", "b/")):
-                cleaned = cleaned[2:]
-            if cleaned and is_sensitive_file(Path(cleaned)):
-                return True
-        return False
+        if header_line.startswith("diff --git "):
+            parts = header_line.split(" ")
+            if len(parts) < 4:
+                return True  # fail-closed on malformed header
+            for token in parts[2:]:
+                cleaned = token.strip().strip('"')
+                if cleaned.startswith(("a/", "b/")):
+                    cleaned = cleaned[2:]
+                if cleaned and is_sensitive_file(Path(cleaned)):
+                    return True
+            return False
+
+        if header_line.startswith(("diff --cc ", "diff --combined ")):
+            path_part = header_line.split(" ", 2)[2].strip().strip('"')
+            if not path_part:
+                return True  # fail-closed
+            return is_sensitive_file(Path(path_part))
+
+        # Unknown diff header format -> fail-closed
+        return True
 
     for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
+        if line.startswith("diff --"):
             if current_lines and not skip_current:
                 sections.append("\n".join(current_lines))
             current_lines = [line]
