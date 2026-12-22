@@ -22,3 +22,9 @@
 6. 分開記錄文字結果與 App 渲染。無預覽但檔案可讀，應記為工具成功、介面待排查。審查工具僅用無敏感資料的測試專案。
 
 新增實測紀錄時列出日期、commit、OS、Python／uv／SDK、客戶端版本、測項、結果與去識別化錯誤。不要附上私人網址、密鑰或完整請求。
+
+## 2026-12-22：Windows x64／Cline 本機模擬
+
+- 基準 `c7d1b2f`（Server 與 `d03e40a` 相同）；VS Code Portable 1.151.1、Cline 4.1.30、Python 3.14.10、uv 0.14.0、MCP SDK 2.4.0。離線 pytest：39 項通過。
+- Cline 透過 Portable 設定啟動本機 stdio 測試代理，代理以 `uv run --offline --frozen --extra dev` 啟動 `cliproxy-mcp`。觀察到 `initialize`、`notifications/initialized`、`tools/list`、`resources/list`；代理轉送了包含 19 個工具的回應。尚未確認 UI 顯示數量或 App 渲染。
+- 獨立測試程序透過同一代理呼叫 `list_models(filter="gpt-image")`，本機模擬回傳 `gpt-image-mock`，其他工具呼叫由代理拒絕。這不是 Server 的 Profile 功能。Cline 內呼叫、真實上游、生圖與 Antigravity 同版重測仍待驗證。
