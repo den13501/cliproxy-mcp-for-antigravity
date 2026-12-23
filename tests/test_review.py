@@ -276,7 +276,8 @@ async def test_split_effort_anthropic_low_explore_high_final(tmp_path: Path) -> 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         budget = body["thinking"]["budget_tokens"]
-        seen_turns.append((budget, "tools" in body))
+        tools_enabled = "tools" in body and body.get("tool_choice") != {"type": "none"}
+        seen_turns.append((budget, tools_enabled))
         turn = len(seen_turns)
 
         if turn == 1:
@@ -295,6 +296,8 @@ async def test_split_effort_anthropic_low_explore_high_final(tmp_path: Path) -> 
                     ],
                 },
             )
+        assert body.get("tool_choice") == {"type": "none"}
+        assert body["max_tokens"] >= 12000 + 16384
         return httpx.Response(
             200,
             json={
@@ -651,3 +654,91 @@ async def test_ask_and_chat_jobs_do_not_consume_review_capacity(tmp_path: Path) 
     rev.finish_success("done")
     ask_job.finish_success("answer")
     chat_job.finish_success("reply")
+
+
+async def test_anthropic_empty_synthesis_triggers_recovery_and_counts_cache_tokens(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "bot.cpp").write_text("void Heal() {}\n", encoding="utf-8")
+    sandbox = WorkspaceSandbox(tmp_path)
+    turn_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        turn_payloads.append(body)
+        turn = len(turn_payloads)
+
+        if turn == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "claude-fable-5-2",
+                    "usage": {
+                        "input_tokens": 10,
+                        "cache_read_input_tokens": 5000,
+                        "cache_creation_input_tokens": 200,
+                        "output_tokens": 100,
+                    },
+                    "content": [
+                        {"type": "thinking", "thinking": "Inspecting bot.cpp", "signature": "s1"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "read_file",
+                            "input": {"path": "bot.cpp"},
+                        },
+                    ],
+                },
+            )
+
+        if turn == 2:
+            # Simulate thinking exhausting max_tokens and emitting no text block
+            assert body.get("tool_choice") == {"type": "none"}
+            assert body["thinking"]["budget_tokens"] == 12000
+            assert body["max_tokens"] >= 12000 + 16384
+            return httpx.Response(
+                200,
+                json={
+                    "model": "claude-fable-5-2",
+                    "usage": {"input_tokens": 12, "cache_read_input_tokens": 8000, "output_tokens": 12000},
+                    "content": [
+                        {"type": "thinking", "thinking": "Exhausted budget...", "signature": "s2"},
+                    ],
+                },
+            )
+
+        # Turn 3: automatic recovery turn disables thinking and gets the report
+        assert "thinking" not in body
+        assert body.get("tool_choice") == {"type": "none"}
+        return httpx.Response(
+            200,
+            json={
+                "model": "claude-fable-5-2",
+                "usage": {"input_tokens": 15, "cache_read_input_tokens": 8500, "output_tokens": 400},
+                "content": [
+                    {"type": "text", "text": "## Recovered Review\nFound issue in bot.cpp:1"},
+                ],
+            },
+        )
+
+    client = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k", stream=False),
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp = await client.agentic_chat(
+        "Audit bot.cpp",
+        tools=READONLY_TOOL_SPECS,
+        tool_executor=sandbox.execute_tool,
+        model="claude-fable-5-2",
+        protocol="anthropic",
+        reasoning_effort="high",
+        explore_reasoning_effort="low",
+        max_steps=1,
+    )
+    assert len(turn_payloads) == 3
+    assert "Recovered Review" in resp.content
+    assert resp.usage is not None
+    # Input tokens now include cached tokens (10+5000+200 + 12+8000 + 15+8500 = 21737)
+    assert resp.usage["input_tokens"] == 21737
+    assert resp.usage["output_tokens"] == 12500

@@ -110,7 +110,7 @@ interface StructuredPayload {
   error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "1.1.0" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "1.1.1" }, {});
 
 let allModels: ModelInfoItem[] = [];
 let modelById = new Map<string, ModelInfoItem>();

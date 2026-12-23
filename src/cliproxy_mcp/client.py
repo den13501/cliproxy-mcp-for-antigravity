@@ -445,7 +445,7 @@ class CLIProxyClient:
             else:
                 filtered_messages.append({"role": role, "content": content})
 
-        resolved_max_tokens = max_tokens or 4096
+        resolved_max_tokens = max_tokens or 8192
         payload: dict[str, Any] = {
             "model": model,
             "messages": filtered_messages,
@@ -455,8 +455,8 @@ class CLIProxyClient:
         if reasoning_effort and reasoning_effort in ANTHROPIC_THINKING_BUDGETS:
             budget = ANTHROPIC_THINKING_BUDGETS[reasoning_effort]
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            if payload["max_tokens"] <= budget:
-                payload["max_tokens"] = budget + 4096
+            if payload["max_tokens"] < budget + 16384:
+                payload["max_tokens"] = budget + 16384
         elif temperature is not None:
             # Anthropic disallows non-1 temperature when extended thinking is enabled.
             payload["temperature"] = temperature
@@ -905,10 +905,12 @@ class CLIProxyClient:
                         model_name = str(msg["model"])
                     raw_usage = msg.get("usage")
                     if isinstance(raw_usage, dict):
-                        if isinstance(raw_usage.get("input_tokens"), int):
-                            input_tokens = raw_usage["input_tokens"]
-                        if isinstance(raw_usage.get("output_tokens"), int):
-                            output_tokens = raw_usage["output_tokens"]
+                        norm = self._normalize_usage(raw_usage)
+                        if norm:
+                            if "input_tokens" in norm:
+                                input_tokens = norm["input_tokens"]
+                            if "output_tokens" in norm:
+                                output_tokens = norm["output_tokens"]
 
             elif etype == "content_block_start":
                 idx = event.get("index")
@@ -942,8 +944,15 @@ class CLIProxyClient:
             elif etype == "content_block_delta":
                 idx = event.get("index")
                 delta = event.get("delta")
-                if isinstance(idx, int) and isinstance(delta, dict) and idx in blocks_by_index:
+                if isinstance(idx, int) and isinstance(delta, dict):
                     dtype = delta.get("type")
+                    if idx not in blocks_by_index:
+                        if dtype == "text_delta":
+                            blocks_by_index[idx] = {"type": "text", "text": ""}
+                        elif dtype in {"thinking_delta", "signature_delta"}:
+                            blocks_by_index[idx] = {"type": "thinking", "thinking": ""}
+                        else:
+                            continue
                     block = blocks_by_index[idx]
                     if dtype == "text_delta" and isinstance(delta.get("text"), str):
                         block["text"] = block.get("text", "") + delta["text"]
@@ -973,10 +982,12 @@ class CLIProxyClient:
             elif etype == "message_delta":
                 raw_usage = event.get("usage")
                 if isinstance(raw_usage, dict):
-                    if isinstance(raw_usage.get("input_tokens"), int):
-                        input_tokens = raw_usage["input_tokens"]
-                    if isinstance(raw_usage.get("output_tokens"), int):
-                        output_tokens = raw_usage["output_tokens"]
+                    norm = self._normalize_usage(raw_usage)
+                    if norm:
+                        if "input_tokens" in norm:
+                            input_tokens = norm["input_tokens"]
+                        if "output_tokens" in norm:
+                            output_tokens = norm["output_tokens"]
 
         ordered_blocks = [blocks_by_index[i] for i in sorted(blocks_by_index)]
         text_parts: list[str] = []
@@ -1205,7 +1216,24 @@ class CLIProxyClient:
                     on_progress(steps_used, "synthesizing", list(tool_trace))
                 messages.append({"role": "user", "content": synthesis_instruction})
                 final_msg = await _post_turn(client, allow_tools=False, effort=final_effort)
-                return _build_response(self._extract_text(final_msg.get("content")))
+                final_text = self._extract_text(final_msg.get("content")).strip()
+                if not final_text and final_effort:
+                    steps_used += 1
+                    if on_progress:
+                        on_progress(steps_used, "synthesizing", list(tool_trace))
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous response produced no visible text (likely exhausted "
+                                "tokens during reasoning). Output the complete final code review "
+                                "report directly in plain Markdown now without further tool calls."
+                            ),
+                        }
+                    )
+                    retry_msg = await _post_turn(client, allow_tools=False, effort=None)
+                    final_text = self._extract_text(retry_msg.get("content")).strip()
+                return _build_response(final_text)
 
         raise CLIProxyError("Agentic OpenAI loop exited unexpectedly without a final response.")
 
@@ -1266,7 +1294,8 @@ class CLIProxyClient:
             effort: str | None,
         ) -> tuple[Any, list[str], list[dict[str, Any]]]:
             nonlocal final_model, total_in, total_out, has_usage
-            resolved_max_tokens = max_tokens or 4096
+            default_cap = 16384 if not allow_tools else 8192
+            resolved_max_tokens = max_tokens or default_cap
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
@@ -1274,14 +1303,19 @@ class CLIProxyClient:
             }
             if allow_tools:
                 payload["tools"] = anthropic_tools
+            elif tool_trace:
+                # Anthropic spec requires `tools` to remain present when history has tool_use/tool_result.
+                payload["tools"] = anthropic_tools
+                payload["tool_choice"] = {"type": "none"}
             if system_prompt:
                 payload["system"] = system_prompt
 
             if effort and effort in ANTHROPIC_THINKING_BUDGETS:
                 budget = ANTHROPIC_THINKING_BUDGETS[effort]
                 payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                if payload["max_tokens"] <= budget:
-                    payload["max_tokens"] = budget + 4096
+                headroom = 16384 if not allow_tools else 8192
+                if payload["max_tokens"] < budget + headroom:
+                    payload["max_tokens"] = budget + headroom
             elif temperature is not None:
                 payload["temperature"] = temperature
 
@@ -1412,9 +1446,37 @@ class CLIProxyClient:
                         or [{"type": "text", "text": synthesis_instruction}],
                     }
                 )
-                _, final_text_parts, _ = await _post_turn(
+                final_blocks, final_text_parts, _ = await _post_turn(
                     client, allow_tools=False, effort=final_effort
                 )
+                if not "\n".join(final_text_parts).strip() and final_effort:
+                    # Recovery turn: thinking likely consumed the output budget before emitting text.
+                    steps_used += 1
+                    if on_progress:
+                        on_progress(steps_used, "synthesizing", list(tool_trace))
+                    if final_blocks:
+                        messages.append({"role": "assistant", "content": final_blocks})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        "Your previous turn produced no visible text (likely "
+                                        "exhausted max_tokens during thinking). Without extended "
+                                        "thinking or tool calls, output the complete final code "
+                                        "review report in Markdown now based on all code inspected."
+                                    ),
+                                }
+                            ],
+                        }
+                    )
+                    _, retry_text_parts, _ = await _post_turn(
+                        client, allow_tools=False, effort=None
+                    )
+                    if "\n".join(retry_text_parts).strip():
+                        final_text_parts = retry_text_parts
                 return _build_response(final_text_parts)
 
         raise CLIProxyError("Agentic Anthropic loop exited unexpectedly without a final response.")
@@ -1440,9 +1502,20 @@ class CLIProxyClient:
     def _normalize_usage(raw_usage: Any) -> dict[str, int] | None:
         if not isinstance(raw_usage, dict):
             return None
-        input_tokens = raw_usage.get("input_tokens")
-        if input_tokens is None:
-            input_tokens = raw_usage.get("prompt_tokens")
+        base_in = raw_usage.get("input_tokens")
+        if base_in is None:
+            base_in = raw_usage.get("prompt_tokens")
+        cache_read = raw_usage.get("cache_read_input_tokens")
+        cache_create = raw_usage.get("cache_creation_input_tokens")
+
+        input_tokens: int | None = None
+        if any(isinstance(v, int) for v in (base_in, cache_read, cache_create)):
+            input_tokens = (
+                (base_in if isinstance(base_in, int) else 0)
+                + (cache_read if isinstance(cache_read, int) else 0)
+                + (cache_create if isinstance(cache_create, int) else 0)
+            )
+
         output_tokens = raw_usage.get("output_tokens")
         if output_tokens is None:
             output_tokens = raw_usage.get("completion_tokens")
