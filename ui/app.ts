@@ -109,7 +109,7 @@ interface StructuredPayload {
   error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "0.4.0" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "1.0.0" }, {});
 
 let allModels: ModelInfoItem[] = [];
 let modelById = new Map<string, ModelInfoItem>();
@@ -124,6 +124,11 @@ let isInlineCompareMode = false;
 let currentJobs: JobSummary[] = [];
 let lastJobsRevision = -1;
 let jobDetailCache = new Map<string, JobSummary>();
+let expandedJobCards = new Map<string, boolean>();
+let expandedJobFocus = new Set<string>();
+let expandedJobTraces = new Map<string, boolean>();
+let expandedJobReasoning = new Map<string, boolean>();
+let expandedJobStream = new Map<string, boolean>();
 let expandedJobReports = new Set<string>();
 let pollTimer: number | null = null;
 let pollInFlight = false;
@@ -1114,6 +1119,91 @@ function statusLabel(status: JobSummary["status"]): string {
   }
 }
 
+interface ParsedTraceItem {
+  kind: "read" | "search" | "list" | "diff" | "tool";
+  badge: string;
+  target: string;
+  shortTarget: string;
+}
+
+function parseTraceEntry(raw: string): ParsedTraceItem {
+  const match = /^([a-zA-Z0-9_]+)\(([\s\S]*)\)$/.exec(raw.trim());
+  if (!match) {
+    return { kind: "tool", badge: "tool", target: raw, shortTarget: raw };
+  }
+  const fn = match[1];
+  const arg = match[2];
+  let kind: ParsedTraceItem["kind"] = "tool";
+  let badge = fn;
+  if (fn === "read_file") {
+    kind = "read";
+    badge = "read";
+  } else if (fn === "search_code") {
+    kind = "search";
+    badge = "search";
+  } else if (fn === "list_files") {
+    kind = "list";
+    badge = "list";
+  } else if (fn === "git_diff") {
+    kind = "diff";
+    badge = "diff";
+  }
+
+  let shortTarget = arg;
+  if ((kind === "read" || kind === "list") && arg.length > 36) {
+    const parts = arg.split("/");
+    if (parts.length > 2) {
+      shortTarget = `…/${parts.slice(-2).join("/")}`;
+    }
+  }
+  return { kind, badge, target: arg, shortTarget };
+}
+
+function summarizeTraceCounts(trace: string[]): string {
+  const counts: Record<string, number> = {};
+  for (const raw of trace) {
+    const { badge } = parseTraceEntry(raw);
+    counts[badge] = (counts[badge] || 0) + 1;
+  }
+  return Object.entries(counts)
+    .map(([k, v]) => `${k} ${v}`)
+    .join(" · ");
+}
+
+function createCancelJobButton(job: JobSummary, compact: boolean): HTMLButtonElement {
+  const btnCancel = document.createElement("button");
+  btnCancel.type = "button";
+  btnCancel.className = compact ? "btn btn-danger btn-xs" : "btn btn-danger";
+  btnCancel.textContent = compact ? "中止" : "中止任務";
+  btnCancel.title = "中止此背景審查任務";
+  btnCancel.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    btnCancel.disabled = true;
+    btnCancel.textContent = "中止中...";
+    try {
+      const res = await app.callServerTool({
+        name: "app_cancel_job",
+        arguments: { job_id: job.job_id },
+      });
+      const { payload, errorText } = extractToolPayload(res);
+      if (errorText) {
+        elMonitorStatus.textContent = `中止失敗：${errorText}`;
+        btnCancel.disabled = false;
+        btnCancel.textContent = compact ? "中止" : "中止任務";
+        return;
+      }
+      if (payload?.jobs) {
+        applyJobsSnapshot(payload.jobs, payload.jobs_revision);
+      }
+    } catch (err) {
+      elMonitorStatus.textContent = `中止失敗：${err instanceof Error ? err.message : String(err)}`;
+      btnCancel.disabled = false;
+      btnCancel.textContent = compact ? "中止" : "中止任務";
+    }
+  });
+  return btnCancel;
+}
+
 function renderJobs(jobs: JobSummary[]): void {
   currentJobs = jobs;
   const runningCount = jobs.filter((j) => j.status === "running").length;
@@ -1137,12 +1227,15 @@ function renderJobs(jobs: JobSummary[]): void {
     elMonitorStatus.textContent = "目前沒有進行中或最近的審查任務";
   }
 
-  // Remember scroll position for running stream boxes so we stay pinned to bottom if already near bottom
-  const prevScrollAtBottom = new Map<string, boolean>();
+  // Remember scroll position for running stream boxes & trace lists so polling never jolts the viewport
+  const prevScrollState = new Map<string, { atBottom: boolean; scrollTop: number }>();
   for (const el of elJobsList.querySelectorAll<HTMLElement>("[data-stream-key]")) {
     const key = el.dataset.streamKey!;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    prevScrollAtBottom.set(key, distFromBottom < 36);
+    prevScrollState.set(key, {
+      atBottom: distFromBottom < 36,
+      scrollTop: el.scrollTop,
+    });
   }
 
   elJobsList.innerHTML = "";
@@ -1155,15 +1248,30 @@ function renderJobs(jobs: JobSummary[]): void {
     return;
   }
 
-  for (const job of jobs) {
+  for (let idx = 0; idx < jobs.length; idx++) {
+    const job = jobs[idx];
+    const isCardOpen = expandedJobCards.has(job.job_id)
+      ? expandedJobCards.get(job.job_id)!
+      : job.status === "running" || idx === 0;
+
     const card = document.createElement("article");
-    card.className = `job-card ${job.status}`;
+    card.className = `job-card ${job.status}${isCardOpen ? "" : " collapsed"}`;
 
     const header = document.createElement("div");
     header.className = "job-header";
 
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "job-title-wrap";
+    const headerTop = document.createElement("div");
+    headerTop.className = "job-header-top";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "job-collapse-btn";
+    toggleBtn.setAttribute("aria-expanded", String(isCardOpen));
+    toggleBtn.title = isCardOpen ? "收合任務卡片" : "展開任務卡片";
+
+    const chevron = document.createElement("span");
+    chevron.className = `chevron${isCardOpen ? " open" : ""}`;
+    chevron.textContent = "▸";
 
     const pill = document.createElement("span");
     pill.className = `status-pill ${job.status}`;
@@ -1173,7 +1281,17 @@ function renderJobs(jobs: JobSummary[]): void {
     modelName.className = "card-model";
     modelName.textContent = job.model;
 
-    titleWrap.append(pill, modelName);
+    toggleBtn.append(chevron, pill, modelName);
+    toggleBtn.addEventListener("click", () => {
+      expandedJobCards.set(job.job_id, !isCardOpen);
+      renderJobs(currentJobs);
+    });
+
+    headerTop.appendChild(toggleBtn);
+
+    if (job.status === "running" && job.is_background) {
+      headerTop.appendChild(createCancelJobButton(job, true));
+    }
 
     const meta = document.createElement("div");
     meta.className = "card-meta";
@@ -1181,37 +1299,128 @@ function renderJobs(jobs: JobSummary[]): void {
       job.explore_effort !== job.final_effort
         ? `${job.explore_effort}→${job.final_effort}`
         : job.final_effort;
-    meta.textContent = [
+    const metaParts = [
       job.protocol,
       `think:${effortStr}`,
       `${phaseLabel(job.phase)} (${job.current_step}/${job.max_steps})`,
       `${job.elapsed_seconds.toFixed(1)}s`,
-    ].join(" · ");
+    ];
+    if (!isCardOpen && job.tool_trace.length > 0) {
+      metaParts.push(`已查閱 ${job.tool_trace.length}`);
+    }
+    meta.textContent = metaParts.join(" · ");
 
-    header.append(titleWrap, meta);
+    header.append(headerTop, meta);
+
+    if (job.status === "running" && job.max_steps > 0) {
+      const pct = Math.max(4, Math.min(100, Math.round((job.current_step / job.max_steps) * 100)));
+      const bar = document.createElement("div");
+      bar.className = "job-progress-bar";
+      const fill = document.createElement("div");
+      fill.className = "job-progress-fill";
+      fill.style.width = `${pct}%`;
+      bar.appendChild(fill);
+      header.appendChild(bar);
+    }
+
     card.appendChild(header);
 
+    if (!isCardOpen) {
+      elJobsList.appendChild(card);
+      continue;
+    }
+
+    const bodyWrap = document.createElement("div");
+    bodyWrap.className = "job-body";
+
     const sub = document.createElement("div");
-    sub.className = "job-sub";
     const repoName = job.workspace_dir.split(/[\\/]/).filter(Boolean).pop() || job.workspace_dir;
-    sub.textContent = job.focus ? `專案：${repoName} · 重點：${job.focus}` : `專案：${repoName} · Job #${job.job_id}`;
-    card.appendChild(sub);
+    const fullSubText = job.focus
+      ? `專案：${repoName} · 重點：${job.focus}`
+      : `專案：${repoName} · Job #${job.job_id}`;
+    const isLongFocus = fullSubText.length > 105;
+    const isFocusOpen = expandedJobFocus.has(job.job_id);
+    sub.className = isLongFocus && !isFocusOpen ? "job-sub clamped clickable" : isLongFocus ? "job-sub clickable" : "job-sub";
+    sub.textContent = fullSubText;
+    if (isLongFocus) {
+      sub.title = isFocusOpen ? "點擊收合重點描述" : "點擊展開完整重點描述";
+      sub.addEventListener("click", () => {
+        if (expandedJobFocus.has(job.job_id)) {
+          expandedJobFocus.delete(job.job_id);
+        } else {
+          expandedJobFocus.add(job.job_id);
+        }
+        renderJobs(currentJobs);
+      });
+    }
+    bodyWrap.appendChild(sub);
 
     if (job.tool_trace.length > 0) {
-      const traceLabel = document.createElement("div");
-      traceLabel.className = "section-label";
-      traceLabel.textContent = `已查閱 (${job.tool_trace.length})`;
-      card.appendChild(traceLabel);
+      const isTraceOpen = expandedJobTraces.get(job.job_id) ?? false;
+      const traceDetails = document.createElement("details");
+      traceDetails.className = "collapsible-box trace-box";
+      traceDetails.open = isTraceOpen;
 
-      const chips = document.createElement("div");
-      chips.className = "trace-chips";
-      for (const item of job.tool_trace) {
-        const chip = document.createElement("span");
-        chip.className = "trace-chip";
-        chip.textContent = item;
-        chips.appendChild(chip);
+      const traceSummary = document.createElement("summary");
+      traceSummary.className = "collapsible-summary";
+      traceSummary.title = summarizeTraceCounts(job.tool_trace);
+
+      const summaryLeft = document.createElement("span");
+      summaryLeft.className = "collapsible-title";
+      summaryLeft.textContent = `已查閱 (${job.tool_trace.length})`;
+
+      const latestParsed = parseTraceEntry(job.tool_trace[job.tool_trace.length - 1]);
+      const latestPreview = document.createElement("span");
+      latestPreview.className = "trace-latest";
+      latestPreview.title = job.tool_trace[job.tool_trace.length - 1];
+
+      const latestBadge = document.createElement("span");
+      latestBadge.className = `trace-kind ${latestParsed.kind}`;
+      latestBadge.textContent = latestParsed.badge;
+
+      const latestTarget = document.createElement("span");
+      latestTarget.className = "trace-latest-text";
+      latestTarget.textContent = latestParsed.shortTarget;
+
+      latestPreview.append(latestBadge, latestTarget);
+      traceSummary.append(summaryLeft, latestPreview);
+
+      const traceList = document.createElement("div");
+      traceList.className = "trace-list";
+      traceList.dataset.streamKey = `${job.job_id}:trace`;
+
+      for (let tIdx = 0; tIdx < job.tool_trace.length; tIdx++) {
+        const rawItem = job.tool_trace[tIdx];
+        const parsed = parseTraceEntry(rawItem);
+        const row = document.createElement("div");
+        row.className = "trace-row";
+        row.title = rawItem;
+
+        const idxEl = document.createElement("span");
+        idxEl.className = "trace-idx";
+        idxEl.textContent = `#${tIdx + 1}`;
+
+        const kindEl = document.createElement("span");
+        kindEl.className = `trace-kind ${parsed.kind}`;
+        kindEl.textContent = parsed.badge;
+
+        const targetEl = document.createElement("span");
+        targetEl.className = "trace-target";
+        targetEl.textContent = parsed.target;
+
+        row.append(idxEl, kindEl, targetEl);
+        traceList.appendChild(row);
       }
-      card.appendChild(chips);
+
+      traceDetails.addEventListener("toggle", () => {
+        expandedJobTraces.set(job.job_id, traceDetails.open);
+        if (traceDetails.open) {
+          traceList.scrollTop = traceList.scrollHeight;
+        }
+      });
+
+      traceDetails.append(traceSummary, traceList);
+      bodyWrap.appendChild(traceDetails);
     }
 
     const detail = jobDetailCache.get(job.job_id);
@@ -1220,46 +1429,88 @@ function renderJobs(jobs: JobSummary[]): void {
     const resultText = detail?.result_text ?? job.result_text ?? null;
 
     if (liveReasoning) {
+      const isReasoningOpen = expandedJobReasoning.has(job.job_id)
+        ? expandedJobReasoning.get(job.job_id)!
+        : job.status === "running";
       const details = document.createElement("details");
-      details.className = "reasoning-box";
-      if (job.status === "running") details.open = true;
+      details.className = "collapsible-box reasoning-box";
+      details.open = isReasoningOpen;
+
       const summary = document.createElement("summary");
-      summary.textContent =
-        job.status === "running" ? "即時思考過程 (Streaming Reasoning)" : "思考過程 (Reasoning)";
+      summary.className = "collapsible-summary";
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "collapsible-title";
+      titleSpan.textContent =
+        job.status === "running" ? "即時思考過程 (Streaming)" : "思考過程 (Reasoning)";
+      const lenSpan = document.createElement("span");
+      lenSpan.className = "collapsible-meta";
+      lenSpan.textContent = `${liveReasoning.length.toLocaleString()} 字元`;
+      summary.append(titleSpan, lenSpan);
+
       const pre = document.createElement("pre");
       pre.className = "stream-pre";
-      const key = `${job.job_id}:reasoning`;
-      pre.dataset.streamKey = key;
+      pre.dataset.streamKey = `${job.job_id}:reasoning`;
       pre.textContent = liveReasoning;
+
+      details.addEventListener("toggle", () => {
+        expandedJobReasoning.set(job.job_id, details.open);
+        if (details.open) {
+          pre.scrollTop = pre.scrollHeight;
+        }
+      });
+
       details.append(summary, pre);
-      card.appendChild(details);
+      bodyWrap.appendChild(details);
     }
 
     if (job.status === "failed" && job.error) {
       const errBox = document.createElement("div");
       errBox.className = "card-body card-error";
       errBox.textContent = `Error: ${job.error}`;
-      card.appendChild(errBox);
+      bodyWrap.appendChild(errBox);
     } else if (job.status === "running" && liveContent) {
-      const sec = document.createElement("div");
-      sec.className = "stream-section";
-      const lbl = document.createElement("div");
-      lbl.className = "section-label";
+      const isStreamOpen = expandedJobStream.has(job.job_id)
+        ? expandedJobStream.get(job.job_id)!
+        : true;
+      const details = document.createElement("details");
+      details.className = "collapsible-box stream-section";
+      details.open = isStreamOpen;
+
+      const summary = document.createElement("summary");
+      summary.className = "collapsible-summary";
+      const lbl = document.createElement("span");
+      lbl.className = "collapsible-title";
       lbl.textContent = "即時輸出 (Streaming)";
+      const lenSpan = document.createElement("span");
+      lenSpan.className = "collapsible-meta";
+      lenSpan.textContent = `${liveContent.length.toLocaleString()} 字元`;
+      summary.append(lbl, lenSpan);
+
       const pre = document.createElement("pre");
       pre.className = "stream-pre";
       pre.dataset.streamKey = `${job.job_id}:content`;
       pre.textContent = liveContent;
-      sec.append(lbl, pre);
-      card.appendChild(sec);
+
+      details.addEventListener("toggle", () => {
+        expandedJobStream.set(job.job_id, details.open);
+        if (details.open) {
+          pre.scrollTop = pre.scrollHeight;
+        }
+      });
+
+      details.append(summary, pre);
+      bodyWrap.appendChild(details);
     } else if (job.status === "completed" && (resultText || job.has_result)) {
       const details = document.createElement("details");
-      details.className = "stream-section";
+      details.className = "collapsible-box stream-section";
       details.open = expandedJobReports.has(job.job_id);
       const summary = document.createElement("summary");
-      summary.className = "section-label";
-      summary.style.cursor = "pointer";
-      summary.textContent = "展開完整審查報告";
+      summary.className = "collapsible-summary";
+      const lbl = document.createElement("span");
+      lbl.className = "collapsible-title";
+      lbl.textContent = "展開完整審查報告";
+      summary.appendChild(lbl);
+
       const body = document.createElement("div");
       body.className = "card-body";
       if (resultText) {
@@ -1282,43 +1533,11 @@ function renderJobs(jobs: JobSummary[]): void {
         }
       });
       details.append(summary, body);
-      card.appendChild(details);
+      bodyWrap.appendChild(details);
     }
 
     const actions = document.createElement("div");
     actions.className = "card-actions";
-
-    if (job.status === "running" && job.is_background) {
-      const btnCancel = document.createElement("button");
-      btnCancel.type = "button";
-      btnCancel.className = "btn btn-danger";
-      btnCancel.textContent = "中止任務";
-      btnCancel.addEventListener("click", async () => {
-        btnCancel.disabled = true;
-        btnCancel.textContent = "中止中...";
-        try {
-          const res = await app.callServerTool({
-            name: "app_cancel_job",
-            arguments: { job_id: job.job_id },
-          });
-          const { payload, errorText } = extractToolPayload(res);
-          if (errorText) {
-            elMonitorStatus.textContent = `中止失敗：${errorText}`;
-            btnCancel.disabled = false;
-            btnCancel.textContent = "中止任務";
-            return;
-          }
-          if (payload?.jobs) {
-            applyJobsSnapshot(payload.jobs, payload.jobs_revision);
-          }
-        } catch (err) {
-          elMonitorStatus.textContent = `中止失敗：${err instanceof Error ? err.message : String(err)}`;
-          btnCancel.disabled = false;
-          btnCancel.textContent = "中止任務";
-        }
-      });
-      actions.appendChild(btnCancel);
-    }
 
     const copySource = job.status === "completed" ? resultText : liveContent;
     if (copySource || (job.status === "completed" && job.has_result)) {
@@ -1389,18 +1608,21 @@ function renderJobs(jobs: JobSummary[]): void {
     }
 
     if (actions.childElementCount > 0) {
-      card.appendChild(actions);
+      bodyWrap.appendChild(actions);
     }
 
+    card.appendChild(bodyWrap);
     elJobsList.appendChild(card);
   }
 
-  // Restore auto-scroll for active streaming boxes
+  // Restore scroll positions smoothly (pin to bottom if user was at bottom, else keep exact scrollTop)
   for (const el of elJobsList.querySelectorAll<HTMLElement>("[data-stream-key]")) {
     const key = el.dataset.streamKey!;
-    const shouldStick = prevScrollAtBottom.has(key) ? prevScrollAtBottom.get(key) : true;
-    if (shouldStick) {
+    const saved = prevScrollState.get(key);
+    if (!saved || saved.atBottom) {
       el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTop = saved.scrollTop;
     }
   }
 }
@@ -1416,6 +1638,16 @@ function applyJobsSnapshot(jobs: JobSummary[], revision?: number): void {
   for (const cachedId of Array.from(jobDetailCache.keys())) {
     if (!activeIds.has(cachedId)) {
       jobDetailCache.delete(cachedId);
+    }
+  }
+  for (const map of [expandedJobCards, expandedJobTraces, expandedJobReasoning, expandedJobStream]) {
+    for (const id of Array.from(map.keys())) {
+      if (!activeIds.has(id)) map.delete(id);
+    }
+  }
+  for (const set of [expandedJobFocus, expandedJobReports]) {
+    for (const id of Array.from(set.values())) {
+      if (!activeIds.has(id)) set.delete(id);
     }
   }
   const nextStatuses = new Map<string, JobSummary["status"]>();
