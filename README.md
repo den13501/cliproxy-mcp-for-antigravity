@@ -16,7 +16,7 @@
 - `edit_image(prompt, image_paths, mask_path?, model?, size?, quality?, background?, output_format?, input_fidelity?, n?, output_path?)`：**參考圖改圖／風格轉換**。可傳入 1 張或多張本機參考圖（及選配遮罩），讓模型依參考圖改背景、融合素材或維持風格再創作。
 - `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，出現在 Antigravity 的**右側面板 `+` 選單**中：
   - **生圖分頁（Image Studio）**：直接挑選生圖模型、尺寸／畫質／透明去背，支援上傳多張參考圖改圖，也支援一鍵將剛生成的圖片設為參考圖連續迭代！
-  - **即時監控分頁（Live Monitor）**：當主對話執行 `review_code` 或 `start_review_code` 時，即時顯示任務進度、目前階段（蒐證查檔中 / 深度審查中）、查閱過的檔案軌跡、**SSE 即時串流思考過程與輸出片段**，並支援一鍵中止背景任務
+  - **即時監控分頁（Live Monitor）**：當主對話執行 `ask_model`、`chat_with_model`、`review_code` 或 `start_review_code` 時，即時顯示任務進度、目前階段（思考 / 回覆中、蒐證查檔中、深度審查撰寫中）、**可折疊的已查閱檔案軌跡（含最新動作預覽）**、**SSE 即時串流思考過程與輸出片段**，並支援從標題列一鍵中止執行中的任務
   - **Playground 分頁**：支援星號釘選常用模型、摺疊全部清單、搜尋與分類篩選
   - **每個已選模型各自獨立設定協定（`openai` / `anthropic`）與思考強度（`off / low / medium / high / xhigh`，預設 `medium`）**，自動記憶於本機 `~/.gemini/config/cliproxy_prefs.json`
   - 自動偵測 CLIProxy 回報的 `context_window` 與 `max_output_tokens` 並顯示每次回覆的實際 token 用量

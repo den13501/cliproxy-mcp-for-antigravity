@@ -453,6 +453,13 @@ def _attach_workspace_files(
     return "\n".join(blocks)
 
 
+def _preview_prompt(text: str, limit: int = 160) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1] + "…"
+
+
 @mcp.tool()
 async def ask_model(
     prompt: str,
@@ -497,17 +504,42 @@ async def ask_model(
         reasoning_effort=reasoning_effort,
         max_tokens=max_tokens,
     )
-    client = CLIProxyClient(config)
-    resp = await client.chat(
-        [{"role": "user", "content": full_prompt}],
+    effort_label = resolved_effort or "off"
+    job = _review_jobs.register_sync(
         model=target_model,
-        system_prompt=system_prompt,
-        temperature=temperature,
-        max_tokens=resolved_max_tokens,
-        reasoning_effort=resolved_effort,
         protocol=resolved_protocol,
+        workspace_dir=workspace_dir or "",
+        explore_effort=effort_label,
+        final_effort=effort_label,
+        max_steps=1,
+        focus=_preview_prompt(prompt),
+        job_type="ask",
+        enforce_capacity=False,
     )
-    return _format_response(resp, include_reasoning=include_reasoning)
+    attached_trace = [f"read_file({p})" for p in (file_paths or [])]
+    job.update_progress(1, "streaming", attached_trace)
+
+    client = CLIProxyClient(config)
+    try:
+        resp = await client.chat(
+            [{"role": "user", "content": full_prompt}],
+            model=target_model,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=resolved_max_tokens,
+            reasoning_effort=resolved_effort,
+            protocol=resolved_protocol,
+            on_chunk=job.append_chunk,
+        )
+        formatted = _format_response(resp, include_reasoning=include_reasoning)
+        job.finish_success(formatted)
+        return formatted
+    except asyncio.CancelledError:
+        job.finish_cancelled()
+        raise
+    except Exception as exc:
+        job.finish_error(str(exc))
+        raise
 
 
 @mcp.tool()
@@ -796,17 +828,46 @@ async def chat_with_model(
         reasoning_effort=reasoning_effort,
         max_tokens=max_tokens,
     )
-    client = CLIProxyClient(config)
-    resp = await client.chat(
-        messages,
+    effort_label = resolved_effort or "off"
+    last_user_msg = ""
+    for msg in reversed(messages):
+        if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+            last_user_msg = msg["content"]
+            break
+    job = _review_jobs.register_sync(
         model=target_model,
-        system_prompt=system_prompt,
-        temperature=temperature,
-        max_tokens=resolved_max_tokens,
-        reasoning_effort=resolved_effort,
         protocol=resolved_protocol,
+        workspace_dir="",
+        explore_effort=effort_label,
+        final_effort=effort_label,
+        max_steps=1,
+        focus=_preview_prompt(last_user_msg or f"{len(messages)} 則對話訊息"),
+        job_type="chat",
+        enforce_capacity=False,
     )
-    return _format_response(resp, include_reasoning=include_reasoning)
+    job.update_progress(1, "streaming", [])
+
+    client = CLIProxyClient(config)
+    try:
+        resp = await client.chat(
+            messages,
+            model=target_model,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=resolved_max_tokens,
+            reasoning_effort=resolved_effort,
+            protocol=resolved_protocol,
+            on_chunk=job.append_chunk,
+        )
+        formatted = _format_response(resp, include_reasoning=include_reasoning)
+        job.finish_success(formatted)
+        return formatted
+    except asyncio.CancelledError:
+        job.finish_cancelled()
+        raise
+    except Exception as exc:
+        job.finish_error(str(exc))
+        raise
 
 
 @mcp.tool(title="Compare CLIProxy Models", meta=INLINE_META)

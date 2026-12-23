@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 JobStatus = Literal["running", "completed", "failed", "cancelled"]
+JobType = Literal["review", "ask", "chat"]
 
 MAX_RETAINED_FINISHED_JOBS = 20
 MAX_LIVE_BUFFER_CHARS = 24_000
@@ -49,6 +50,7 @@ class ReviewJob:
     final_effort: str
     max_steps: int
     focus: str = ""
+    job_type: JobType = "review"
     is_background: bool = True
     status: JobStatus = "running"
     phase: str = "starting"
@@ -137,6 +139,7 @@ class ReviewJob:
         """Lightweight summary for frequent Live Monitor polling (omits large text buffers)."""
         return {
             "job_id": self.job_id,
+            "job_type": self.job_type,
             "model": self.model,
             "protocol": self.protocol,
             "workspace_dir": self.workspace_dir,
@@ -196,7 +199,9 @@ class ReviewJobManager:
         return _max_running_reviews()
 
     def _assert_running_capacity(self) -> None:
-        running = sum(1 for j in self._jobs.values() if j.status == "running")
+        running = sum(
+            1 for j in self._jobs.values() if j.status == "running" and j.job_type == "review"
+        )
         limit = self._running_limit()
         if running >= limit:
             raise RuntimeError(
@@ -214,9 +219,12 @@ class ReviewJobManager:
         final_effort: str,
         max_steps: int,
         focus: str = "",
+        job_type: JobType = "review",
+        enforce_capacity: bool = True,
     ) -> ReviewJob:
-        """Create a tracked job entry for a synchronous `review_code` call."""
-        self._assert_running_capacity()
+        """Create a tracked job entry for a synchronous `review_code`, `ask_model`, or `chat_with_model` call."""
+        if enforce_capacity and job_type == "review":
+            self._assert_running_capacity()
         self._prune_old_jobs()
         job_id = uuid.uuid4().hex[:8]
         try:
@@ -233,6 +241,7 @@ class ReviewJobManager:
             final_effort=final_effort,
             max_steps=max_steps,
             focus=focus,
+            job_type=job_type,
             is_background=False,
             _task=current_task,
             _on_terminal=self._prune_old_jobs,

@@ -302,6 +302,7 @@ class CLIProxyClient:
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
         protocol: str | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> ModelResponse:
         """Send a chat completion request via OpenAI or Anthropic protocol."""
         target_model = (model or self.config.default_model).strip()
@@ -333,6 +334,7 @@ class CLIProxyClient:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 reasoning_effort=normalized_effort,
+                on_chunk=on_chunk,
             )
 
         return await self._chat_openai(
@@ -342,6 +344,7 @@ class CLIProxyClient:
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=normalized_effort,
+            on_chunk=on_chunk,
         )
 
     async def _chat_openai(
@@ -353,6 +356,7 @@ class CLIProxyClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> ModelResponse:
         payload_messages: list[dict[str, str]] = []
         if system_prompt:
@@ -371,6 +375,25 @@ class CLIProxyClient:
             payload["reasoning_effort"] = reasoning_effort
 
         async with self._build_client() as client:
+            if on_chunk is not None:
+                message, resp_model, usage = await self._post_openai_chat(
+                    client,
+                    payload,
+                    use_stream=self.config.stream,
+                    on_chunk=on_chunk,
+                )
+                content = self._extract_text(message.get("content"))
+                reasoning = message.get("reasoning_content") or message.get("reasoning")
+                if reasoning is not None and not isinstance(reasoning, str):
+                    reasoning = self._extract_text(reasoning)
+                return ModelResponse(
+                    model=resp_model or model,
+                    protocol="openai",
+                    content=content,
+                    reasoning=reasoning,
+                    usage=usage,
+                )
+
             resp = await client.post(
                 "/chat/completions",
                 headers=self._openai_headers(),
@@ -407,6 +430,7 @@ class CLIProxyClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> ModelResponse:
         system_parts: list[str] = []
         if system_prompt:
@@ -441,6 +465,23 @@ class CLIProxyClient:
             payload["system"] = "\n\n".join(system_parts)
 
         async with self._build_client() as client:
+            if on_chunk is not None:
+                _blocks, text_parts, thinking_parts, _tools, resp_model, usage = (
+                    await self._post_anthropic_messages(
+                        client,
+                        payload,
+                        use_stream=self.config.stream,
+                        on_chunk=on_chunk,
+                    )
+                )
+                return ModelResponse(
+                    model=resp_model or model,
+                    protocol="anthropic",
+                    content="\n".join(text_parts).strip(),
+                    reasoning="\n".join(thinking_parts).strip() or None,
+                    usage=usage,
+                )
+
             resp = await client.post(
                 "/messages",
                 headers=self._anthropic_headers(),

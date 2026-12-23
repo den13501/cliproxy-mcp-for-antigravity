@@ -532,3 +532,122 @@ async def test_review_code_tool_registered() -> None:
     assert "job_id" in tools["get_review_result"].input_schema["required"]
     assert tools["app_list_jobs"].meta["ui"]["visibility"] == ["app"]
     assert tools["app_cancel_job"].meta["ui"]["visibility"] == ["app"]
+
+
+async def test_chat_streaming_on_chunk_openai_and_anthropic() -> None:
+    openai_chunks: list[tuple[str, str]] = []
+    anthropic_chunks: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["stream"] is True
+        if request.url.path == "/v1/chat/completions":
+            sse = "\n".join(
+                [
+                    'data: {"model":"gpt-6.3-astra","choices":[{"delta":{"reasoning_content":"Thinking..."}}]}',
+                    'data: {"model":"gpt-6.3-astra","choices":[{"delta":{"content":"Hello "}}]}',
+                    'data: {"model":"gpt-6.3-astra","choices":[{"delta":{"content":"Astra!"}}]}',
+                    'data: {"model":"gpt-6.3-astra","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}',
+                    "data: [DONE]",
+                ]
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+        sse = "\n".join(
+            [
+                'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-fable-5-2","usage":{"input_tokens":12,"output_tokens":0}}}',
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Deep thought"}}',
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+                'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi Fable!"}}',
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}',
+                'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":7}}',
+            ]
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+    client = CLIProxyClient(
+        CLIProxyConfig(base_url="http://localhost:8317/v1", api_key="k", stream=True),
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp_oai = await client.chat(
+        [{"role": "user", "content": "hi"}],
+        model="gpt-6.3-astra",
+        protocol="openai",
+        on_chunk=lambda kind, text: openai_chunks.append((kind, text)),
+    )
+    assert resp_oai.content == "Hello Astra!"
+    assert resp_oai.reasoning == "Thinking..."
+    assert ("reasoning", "Thinking...") in openai_chunks
+    assert ("content", "Astra!") in openai_chunks
+
+    resp_ant = await client.chat(
+        [{"role": "user", "content": "hi"}],
+        model="claude-fable-5-2",
+        protocol="anthropic",
+        reasoning_effort="high",
+        on_chunk=lambda kind, text: anthropic_chunks.append((kind, text)),
+    )
+    assert resp_ant.content == "Hi Fable!"
+    assert resp_ant.reasoning == "Deep thought"
+    assert ("reasoning", "Deep thought") in anthropic_chunks
+    assert ("content", "Hi Fable!") in anthropic_chunks
+
+
+async def test_ask_and_chat_jobs_do_not_consume_review_capacity(tmp_path: Path) -> None:
+    from cliproxy_mcp.jobs import ReviewJobManager
+
+    mgr = ReviewJobManager(max_running=1)
+    rev = mgr.register_sync(
+        model="gpt-6.3-astra",
+        protocol="openai",
+        workspace_dir=str(tmp_path),
+        explore_effort="low",
+        final_effort="high",
+        max_steps=5,
+        job_type="review",
+    )
+    assert rev.job_type == "review"
+
+    # Second review must be blocked by max_running=1
+    with pytest.raises(RuntimeError, match="Maximum concurrent running reviews"):
+        mgr.register_sync(
+            model="gpt-6.3-astra",
+            protocol="openai",
+            workspace_dir=str(tmp_path),
+            explore_effort="low",
+            final_effort="high",
+            max_steps=5,
+            job_type="review",
+        )
+
+    # ask & chat jobs must still register freely for Live Monitor
+    ask_job = mgr.register_sync(
+        model="claude-fable-5-2",
+        protocol="anthropic",
+        workspace_dir="",
+        explore_effort="high",
+        final_effort="high",
+        max_steps=1,
+        focus="Evaluate plan",
+        job_type="ask",
+        enforce_capacity=False,
+    )
+    chat_job = mgr.register_sync(
+        model="gpt-6.3-astra",
+        protocol="openai",
+        workspace_dir="",
+        explore_effort="medium",
+        final_effort="medium",
+        max_steps=1,
+        focus="Follow-up",
+        job_type="chat",
+        enforce_capacity=False,
+    )
+    assert ask_job.to_list_item_dict()["job_type"] == "ask"
+    assert chat_job.to_list_item_dict()["job_type"] == "chat"
+    rev.finish_success("done")
+    ask_job.finish_success("answer")
+    chat_job.finish_success("reply")

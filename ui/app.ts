@@ -44,6 +44,7 @@ interface QueryResultItem {
 
 interface JobSummary {
   job_id: string;
+  job_type?: "review" | "ask" | "chat";
   model: string;
   protocol: string;
   workspace_dir: string;
@@ -109,7 +110,7 @@ interface StructuredPayload {
   error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "1.0.0" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "1.1.0" }, {});
 
 let allModels: ModelInfoItem[] = [];
 let modelById = new Map<string, ModelInfoItem>();
@@ -1091,6 +1092,8 @@ function phaseLabel(phase: string): string {
   switch (phase) {
     case "starting":
       return "啟動中";
+    case "streaming":
+      return "思考 / 回覆中";
     case "exploring":
       return "蒐證查檔中";
     case "synthesizing":
@@ -1103,6 +1106,17 @@ function phaseLabel(phase: string): string {
       return "已中止";
     default:
       return phase;
+  }
+}
+
+function jobTypeLabel(jobType?: JobSummary["job_type"]): string {
+  switch (jobType) {
+    case "ask":
+      return "提問";
+    case "chat":
+      return "對話";
+    default:
+      return "審查";
   }
 }
 
@@ -1220,11 +1234,11 @@ function renderJobs(jobs: JobSummary[]): void {
   } else if (jobs.length > 0) {
     elMonitorBadge.textContent = String(jobs.length);
     elMonitorBadge.classList.remove("hidden", "pulsing");
-    elMonitorStatus.textContent = `最近 ${jobs.length} 筆審查紀錄（新任務啟動時自動更新）`;
+    elMonitorStatus.textContent = `最近 ${jobs.length} 筆模型任務（新任務啟動時自動更新）`;
   } else {
     elMonitorBadge.classList.add("hidden");
     elMonitorBadge.classList.remove("pulsing");
-    elMonitorStatus.textContent = "目前沒有進行中或最近的審查任務";
+    elMonitorStatus.textContent = "目前沒有進行中或最近的任務";
   }
 
   // Remember scroll position for running stream boxes & trace lists so polling never jolts the viewport
@@ -1243,7 +1257,7 @@ function renderJobs(jobs: JobSummary[]): void {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     empty.textContent =
-      "在主對話中呼叫 review_code 或 start_review_code 時，這裡會即時顯示模型思考過程、查閱的檔案與進度。";
+      "在主對話中呼叫 ask_model、chat_with_model、review_code 或 start_review_code 時，這裡會即時顯示模型思考過程、查閱的檔案與即時輸出。";
     elJobsList.appendChild(empty);
     return;
   }
@@ -1277,11 +1291,16 @@ function renderJobs(jobs: JobSummary[]): void {
     pill.className = `status-pill ${job.status}`;
     pill.textContent = statusLabel(job.status);
 
+    const jobType = job.job_type || "review";
+    const typePill = document.createElement("span");
+    typePill.className = `job-type-pill ${jobType}`;
+    typePill.textContent = jobTypeLabel(jobType);
+
     const modelName = document.createElement("span");
     modelName.className = "card-model";
     modelName.textContent = job.model;
 
-    toggleBtn.append(chevron, pill, modelName);
+    toggleBtn.append(chevron, pill, typePill, modelName);
     toggleBtn.addEventListener("click", () => {
       expandedJobCards.set(job.job_id, !isCardOpen);
       renderJobs(currentJobs);
@@ -1289,7 +1308,7 @@ function renderJobs(jobs: JobSummary[]): void {
 
     headerTop.appendChild(toggleBtn);
 
-    if (job.status === "running" && job.is_background) {
+    if (job.status === "running") {
       headerTop.appendChild(createCancelJobButton(job, true));
     }
 
@@ -1299,10 +1318,14 @@ function renderJobs(jobs: JobSummary[]): void {
       job.explore_effort !== job.final_effort
         ? `${job.explore_effort}→${job.final_effort}`
         : job.final_effort;
+    const isReviewJob = jobType === "review";
+    const phasePart = isReviewJob
+      ? `${phaseLabel(job.phase)} (${job.current_step}/${job.max_steps})`
+      : phaseLabel(job.phase);
     const metaParts = [
       job.protocol,
       `think:${effortStr}`,
-      `${phaseLabel(job.phase)} (${job.current_step}/${job.max_steps})`,
+      phasePart,
       `${job.elapsed_seconds.toFixed(1)}s`,
     ];
     if (!isCardOpen && job.tool_trace.length > 0) {
@@ -1312,7 +1335,7 @@ function renderJobs(jobs: JobSummary[]): void {
 
     header.append(headerTop, meta);
 
-    if (job.status === "running" && job.max_steps > 0) {
+    if (isReviewJob && job.status === "running" && job.max_steps > 0) {
       const pct = Math.max(4, Math.min(100, Math.round((job.current_step / job.max_steps) * 100)));
       const bar = document.createElement("div");
       bar.className = "job-progress-bar";
@@ -1334,10 +1357,17 @@ function renderJobs(jobs: JobSummary[]): void {
     bodyWrap.className = "job-body";
 
     const sub = document.createElement("div");
-    const repoName = job.workspace_dir.split(/[\\/]/).filter(Boolean).pop() || job.workspace_dir;
-    const fullSubText = job.focus
-      ? `專案：${repoName} · 重點：${job.focus}`
-      : `專案：${repoName} · Job #${job.job_id}`;
+    const repoName = job.workspace_dir
+      ? job.workspace_dir.split(/[\\/]/).filter(Boolean).pop() || job.workspace_dir
+      : "";
+    const focusPrefix = isReviewJob ? "重點" : jobType === "chat" ? "對話" : "提問";
+    const fullSubText = repoName
+      ? job.focus
+        ? `專案：${repoName} · ${focusPrefix}：${job.focus}`
+        : `專案：${repoName} · Job #${job.job_id}`
+      : job.focus
+        ? `${focusPrefix}：${job.focus}`
+        : `Job #${job.job_id}`;
     const isLongFocus = fullSubText.length > 105;
     const isFocusOpen = expandedJobFocus.has(job.job_id);
     sub.className = isLongFocus && !isFocusOpen ? "job-sub clamped clickable" : isLongFocus ? "job-sub clickable" : "job-sub";
@@ -1508,7 +1538,7 @@ function renderJobs(jobs: JobSummary[]): void {
       summary.className = "collapsible-summary";
       const lbl = document.createElement("span");
       lbl.className = "collapsible-title";
-      lbl.textContent = "展開完整審查報告";
+      lbl.textContent = isReviewJob ? "展開完整審查報告" : "展開完整回覆";
       summary.appendChild(lbl);
 
       const body = document.createElement("div");
