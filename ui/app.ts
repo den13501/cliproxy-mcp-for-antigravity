@@ -110,7 +110,7 @@ interface StructuredPayload {
   error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "1.1.1" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "1.1.2" }, {});
 
 let allModels: ModelInfoItem[] = [];
 let modelById = new Map<string, ModelInfoItem>();
@@ -131,6 +131,7 @@ let expandedJobTraces = new Map<string, boolean>();
 let expandedJobReasoning = new Map<string, boolean>();
 let expandedJobStream = new Map<string, boolean>();
 let expandedJobReports = new Set<string>();
+let autoRefreshJobs = true;
 let pollTimer: number | null = null;
 let pollInFlight = false;
 let hasAutoSwitchedToMonitor = false;
@@ -177,6 +178,7 @@ const elBtnImgRun = document.getElementById("btn-img-run") as HTMLButtonElement;
 const elImgGallery = document.getElementById("img-gallery")!;
 const elMonitorPanel = document.getElementById("monitor-panel")!;
 const elMonitorStatus = document.getElementById("monitor-status")!;
+const elMonitorAutoRefresh = document.getElementById("monitor-auto-refresh") as HTMLInputElement;
 const elBtnRefreshJobs = document.getElementById("btn-refresh-jobs") as HTMLButtonElement;
 const elJobsList = document.getElementById("jobs-list")!;
 const elPlaygroundPanel = document.getElementById("playground-panel")!;
@@ -1218,15 +1220,16 @@ function createCancelJobButton(job: JobSummary, compact: boolean): HTMLButtonEle
   return btnCancel;
 }
 
-function renderJobs(jobs: JobSummary[]): void {
-  currentJobs = jobs;
+function updateMonitorStatusLine(jobs: JobSummary[]): void {
   const runningCount = jobs.filter((j) => j.status === "running").length;
 
   if (runningCount > 0) {
     elMonitorBadge.textContent = String(runningCount);
     elMonitorBadge.classList.remove("hidden");
     elMonitorBadge.classList.add("pulsing");
-    elMonitorStatus.textContent = `執行中 ${runningCount} 個任務（每 1.5 秒自動更新）`;
+    elMonitorStatus.textContent = autoRefreshJobs
+      ? `執行中 ${runningCount} 個任務（每 1.5 秒自動更新）`
+      : `執行中 ${runningCount} 個任務（已暫停自動更新）`;
     if (!hasAutoSwitchedToMonitor && !isInlineCompareMode) {
       hasAutoSwitchedToMonitor = true;
       setActiveTab("monitor");
@@ -1234,14 +1237,24 @@ function renderJobs(jobs: JobSummary[]): void {
   } else if (jobs.length > 0) {
     elMonitorBadge.textContent = String(jobs.length);
     elMonitorBadge.classList.remove("hidden", "pulsing");
-    elMonitorStatus.textContent = `最近 ${jobs.length} 筆模型任務（新任務啟動時自動更新）`;
+    elMonitorStatus.textContent = autoRefreshJobs
+      ? `最近 ${jobs.length} 筆模型任務（新任務啟動時自動更新）`
+      : `最近 ${jobs.length} 筆模型任務（已暫停自動更新）`;
   } else {
     elMonitorBadge.classList.add("hidden");
     elMonitorBadge.classList.remove("pulsing");
-    elMonitorStatus.textContent = "目前沒有進行中或最近的任務";
+    elMonitorStatus.textContent = autoRefreshJobs
+      ? "目前沒有進行中或最近的任務"
+      : "目前沒有任務（已暫停自動更新）";
   }
+}
 
-  // Remember scroll position for running stream boxes & trace lists so polling never jolts the viewport
+function renderJobs(jobs: JobSummary[]): void {
+  currentJobs = jobs;
+  updateMonitorStatusLine(jobs);
+
+  // Preserve outer page scroll AND every inner scrollable box so polling never jolts the viewport
+  const prevWindowScrollY = window.scrollY;
   const prevScrollState = new Map<string, { atBottom: boolean; scrollTop: number }>();
   for (const el of elJobsList.querySelectorAll<HTMLElement>("[data-stream-key]")) {
     const key = el.dataset.streamKey!;
@@ -1418,6 +1431,7 @@ function renderJobs(jobs: JobSummary[]): void {
       const traceList = document.createElement("div");
       traceList.className = "trace-list";
       traceList.dataset.streamKey = `${job.job_id}:trace`;
+      traceList.dataset.autoFollow = job.status === "running" ? "true" : "false";
 
       for (let tIdx = 0; tIdx < job.tool_trace.length; tIdx++) {
         const rawItem = job.tool_trace[tIdx];
@@ -1442,9 +1456,12 @@ function renderJobs(jobs: JobSummary[]): void {
         traceList.appendChild(row);
       }
 
+      let prevTraceOpen = isTraceOpen;
       traceDetails.addEventListener("toggle", () => {
+        const openedByUser = !prevTraceOpen && traceDetails.open;
+        prevTraceOpen = traceDetails.open;
         expandedJobTraces.set(job.job_id, traceDetails.open);
-        if (traceDetails.open) {
+        if (openedByUser && job.status === "running") {
           traceList.scrollTop = traceList.scrollHeight;
         }
       });
@@ -1480,11 +1497,15 @@ function renderJobs(jobs: JobSummary[]): void {
       const pre = document.createElement("pre");
       pre.className = "stream-pre";
       pre.dataset.streamKey = `${job.job_id}:reasoning`;
+      pre.dataset.autoFollow = job.status === "running" ? "true" : "false";
       pre.textContent = liveReasoning;
 
+      let prevReasoningOpen = isReasoningOpen;
       details.addEventListener("toggle", () => {
+        const openedByUser = !prevReasoningOpen && details.open;
+        prevReasoningOpen = details.open;
         expandedJobReasoning.set(job.job_id, details.open);
-        if (details.open) {
+        if (openedByUser && job.status === "running") {
           pre.scrollTop = pre.scrollHeight;
         }
       });
@@ -1519,11 +1540,15 @@ function renderJobs(jobs: JobSummary[]): void {
       const pre = document.createElement("pre");
       pre.className = "stream-pre";
       pre.dataset.streamKey = `${job.job_id}:content`;
+      pre.dataset.autoFollow = "true";
       pre.textContent = liveContent;
 
+      let prevStreamOpen = isStreamOpen;
       details.addEventListener("toggle", () => {
+        const openedByUser = !prevStreamOpen && details.open;
+        prevStreamOpen = details.open;
         expandedJobStream.set(job.job_id, details.open);
-        if (details.open) {
+        if (openedByUser) {
           pre.scrollTop = pre.scrollHeight;
         }
       });
@@ -1543,6 +1568,8 @@ function renderJobs(jobs: JobSummary[]): void {
 
       const body = document.createElement("div");
       body.className = "card-body";
+      body.dataset.streamKey = `${job.job_id}:report`;
+      body.dataset.autoFollow = "false";
       if (resultText) {
         renderMarkdown(body, resultText);
       } else {
@@ -1645,24 +1672,39 @@ function renderJobs(jobs: JobSummary[]): void {
     elJobsList.appendChild(card);
   }
 
-  // Restore scroll positions smoothly (pin to bottom if user was at bottom, else keep exact scrollTop)
+  // Restore scroll positions smoothly:
+  // - Running stream boxes auto-follow bottom ONLY if user was already at bottom (or first render).
+  // - Finished boxes & reports ALWAYS preserve exact scrollTop (defaulting to top 0 on first render).
   for (const el of elJobsList.querySelectorAll<HTMLElement>("[data-stream-key]")) {
     const key = el.dataset.streamKey!;
+    const autoFollow = el.dataset.autoFollow === "true";
     const saved = prevScrollState.get(key);
-    if (!saved || saved.atBottom) {
+    if (saved) {
+      el.scrollTop = autoFollow && saved.atBottom ? el.scrollHeight : saved.scrollTop;
+    } else if (autoFollow) {
       el.scrollTop = el.scrollHeight;
     } else {
-      el.scrollTop = saved.scrollTop;
+      el.scrollTop = 0;
     }
+  }
+  if (Math.abs(window.scrollY - prevWindowScrollY) > 1) {
+    window.scrollTo(0, prevWindowScrollY);
   }
 }
 
 function applyJobsSnapshot(jobs: JobSummary[], revision?: number): void {
+  const hasRunning = jobs.some((j) => j.status === "running");
+  const isUnchangedRevision = typeof revision === "number" && revision === lastJobsRevision;
   if (typeof revision === "number") {
     if (revision < lastJobsRevision) {
       return;
     }
     lastJobsRevision = revision;
+  }
+  // Skip redundant DOM rebuilds when nothing changed and no job is running (keeps scroll & text selection rock-solid)
+  if (isUnchangedRevision && !hasRunning && currentJobs.length === jobs.length) {
+    updateMonitorStatusLine(currentJobs);
+    return;
   }
   const activeIds = new Set(jobs.map((j) => j.job_id));
   for (const cachedId of Array.from(jobDetailCache.keys())) {
@@ -1742,11 +1784,11 @@ async function pollJobsNow(): Promise<void> {
 }
 
 function scheduleNextJobPoll(): void {
-  if (isInlineCompareMode) return;
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer);
     pollTimer = null;
   }
+  if (isInlineCompareMode || !autoRefreshJobs) return;
   const hasRunning = currentJobs.some((j) => j.status === "running");
   const delayMs = hasRunning ? 1500 : activeTab === "monitor" ? 3500 : 6000;
   pollTimer = window.setTimeout(() => {
@@ -2033,6 +2075,17 @@ elBtnRefresh.addEventListener("click", () => {
 
 elBtnRefreshJobs.addEventListener("click", () => {
   void pollJobsNow();
+});
+
+elMonitorAutoRefresh.addEventListener("change", () => {
+  autoRefreshJobs = elMonitorAutoRefresh.checked;
+  updateMonitorStatusLine(currentJobs);
+  if (autoRefreshJobs) {
+    void pollJobsNow();
+  } else if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
 });
 
 elViewTabs.addEventListener("click", (event) => {
