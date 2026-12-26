@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cliproxy-mcp-for-antigravity"
-version = "1.1.2"
+version = "1.2.0"
 description = "MCP server for calling models hosted on a personal CLIProxy (OpenAI & Anthropic compatible)."
 readme = "README.md"
 requires-python = ">=3.10"

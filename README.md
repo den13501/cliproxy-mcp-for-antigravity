@@ -15,6 +15,7 @@
 - `generate_image(prompt, model?, size?, quality?, background?, output_format?, n?, output_path?)`：**文字生圖**（支援 `gpt-image-2.6` 等模型），支援透明去背與自訂存檔路徑，並在對話中內嵌圖片預覽卡片。
 - `edit_image(prompt, image_paths, mask_path?, model?, size?, quality?, background?, output_format?, input_fidelity?, n?, output_path?)`：**參考圖改圖／風格轉換**。可傳入 1 張或多張本機參考圖（及選配遮罩），讓模型依參考圖改背景、融合素材或維持風格再創作。
 - `open_playground(prompt?)`：**CLIProxy 互動工作台（MCP App）**，出現在 Antigravity 的**右側面板 `+` 選單**中：
+  - **連線端點切換（Header `⚙` 膠囊）**：支援免重啟熱切換多個 CLIProxy 位址（例如家中內網 IP 與外網預設），內建 **自動內網優先（Auto Fallback）** 模式（短逾時探測內網、連不上自動退回環境變數外網位址並快取結果）與一鍵測試連線延遲；API Key 僅保留在 `mcp_config.json` 不傳到前端
   - **生圖分頁（Image Studio）**：直接挑選生圖模型、尺寸／畫質／透明去背，支援上傳多張參考圖改圖，也支援一鍵將剛生成的圖片設為參考圖連續迭代！
   - **即時監控分頁（Live Monitor）**：當主對話執行 `ask_model`、`chat_with_model`、`review_code` 或 `start_review_code` 時，即時顯示任務進度、目前階段（思考 / 回覆中、蒐證查檔中、深度審查撰寫中）、**可折疊的已查閱檔案軌跡（含最新動作預覽）**、**SSE 即時串流思考過程與輸出片段**，並支援從標題列一鍵中止執行中的任務
   - **Playground 分頁**：支援星號釘選常用模型、摺疊全部清單、搜尋與分類篩選
@@ -34,6 +35,7 @@
 | `CLIPROXY_PROTOCOL` | ❌ | `openai` | 預設協定：`openai` 或 `anthropic`（單次呼叫時仍可用 `protocol` 參數覆蓋） |
 | `CLIPROXY_TIMEOUT` | ❌ | `180` | 請求逾時秒數（推理模型建議設 180 秒以上） |
 | `CLIPROXY_STREAM` | ❌ | `true` | 是否啟用 SSE 串流接收審查思考過程與輸出（設為 `false` 可切回非串流模式） |
+| `CLIPROXY_LAN_PROBE_TIMEOUT` | ❌ | `1.2` | 自動內網優先模式下探測內網端點的逾時秒數（上限 10 秒） |
 | `CLIPROXY_ALLOWED_WORKSPACE_ROOTS` | ❌ | `""` | 選配安全邊界：以系統路徑分隔符（Windows `;`、macOS/Linux `:`）列出允許 `review_code` 與圖片讀寫的根目錄 |
 | `CLIPROXY_ALLOWED_IMAGE_HOSTS` | ❌ | `""` | 選配：當上游以外部 URL 回傳圖片時，允許下載的額外主機名稱（逗號分隔；預設僅信任 CLIProxy 本身主機） |
 | `CLIPROXY_MAX_RUNNING_REVIEWS` | ❌ | `3` | 同時執行中的程式碼審查任務上限 |

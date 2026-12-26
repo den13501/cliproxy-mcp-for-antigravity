@@ -17,9 +17,61 @@
       </div>
       <div class="header-actions">
         <button id="btn-toggle-catalog" class="btn btn-ghost hidden" type="button">展開全部模型</button>
+        <button id="btn-connection" class="conn-pill" type="button" title="連線端點設定">
+          <span id="conn-dot" class="conn-dot"></span>
+          <span id="conn-label">預設</span>
+          <span class="conn-gear" aria-hidden="true">⚙</span>
+        </button>
         <button id="btn-refresh" class="btn btn-ghost" type="button" title="重新整理">↻</button>
       </div>
     </header>
+
+    <section id="connection-panel" class="connection-panel hidden" aria-label="連線端點設定">
+      <div class="conn-panel-header">
+        <div class="conn-active-info">
+          <div class="conn-active-top">
+            <span id="conn-active-badge" class="conn-state-badge">預設 (ENV)</span>
+            <span id="conn-active-latency" class="conn-latency hidden"></span>
+          </div>
+          <div id="conn-active-url" class="conn-url"></div>
+          <div id="conn-fallback-note" class="conn-fallback-note hidden"></div>
+        </div>
+        <div class="conn-panel-actions">
+          <button id="btn-conn-reprobe" class="btn btn-ghost btn-xs" type="button" title="立即重新偵測內網並重新載入模型">↻ 重測</button>
+          <button id="btn-conn-close" class="btn btn-ghost btn-xs" type="button" title="收合設定">✕</button>
+        </div>
+      </div>
+
+      <div class="conn-mode-row">
+        <span class="section-label">連線模式</span>
+        <div id="conn-mode-pills" class="filter-pills">
+          <button class="pill" data-mode="auto" type="button">自動（內網優先）</button>
+          <button class="pill" data-mode="manual" type="button">手動指定</button>
+          <button class="pill active" data-mode="env" type="button">環境變數預設</button>
+        </div>
+      </div>
+
+      <div class="conn-endpoints-section">
+        <div class="section-label">端點清單</div>
+        <div id="conn-endpoints-list" class="conn-endpoints-list"></div>
+      </div>
+
+      <div class="conn-form">
+        <div id="conn-form-title" class="section-label">新增自訂端點（例如家中內網 IP）</div>
+        <div class="conn-form-row">
+          <input id="conn-input-name" class="input conn-input-name" type="text" maxlength="40" placeholder="名稱（例：家中內網）" />
+          <input id="conn-input-url" class="input conn-input-url" type="url" placeholder="http://192.168.1.50:8317/v1" />
+        </div>
+        <div class="conn-form-footer">
+          <span id="conn-form-status" class="status-text">API Key 沿用 mcp_config.json，不會傳到前端</span>
+          <div class="conn-form-btns">
+            <button id="btn-conn-test" class="btn btn-xs" type="button">測試連線</button>
+            <button id="btn-conn-cancel-edit" class="btn btn-ghost btn-xs hidden" type="button">取消</button>
+            <button id="btn-conn-submit" class="btn btn-primary btn-xs" type="button">新增端點</button>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <nav id="view-tabs" class="view-tabs">
       <button id="tab-playground" class="view-tab active" data-tab="playground" type="button">Playground</button>

@@ -6,6 +6,31 @@ import {
 
 type Protocol = "openai" | "anthropic";
 type ReasoningEffort = "off" | "low" | "medium" | "high" | "xhigh";
+type ConnectionMode = "env" | "manual" | "auto";
+
+interface EndpointProfileItem {
+  id: string;
+  name: string;
+  base_url: string;
+}
+
+interface ResolvedEndpointInfo {
+  base_url: string;
+  source: "env" | "manual" | "auto_lan" | "auto_fallback";
+  label: string;
+  endpoint_id?: string | null;
+  latency_ms?: number | null;
+  fallback_reason?: string | null;
+}
+
+interface ConnectionStateData {
+  env_base_url: string;
+  mode: ConnectionMode;
+  active_endpoint_id?: string | null;
+  auto_lan_endpoint_id?: string | null;
+  endpoints: EndpointProfileItem[];
+  resolved?: ResolvedEndpointInfo | null;
+}
 
 interface ModelInfoItem {
   id: string;
@@ -97,6 +122,11 @@ interface StructuredPayload {
   default_image_model?: string;
   default_protocol?: string;
   preferences?: PreferencesData;
+  connection?: ConnectionStateData;
+  ok?: boolean;
+  normalized_url?: string;
+  latency_ms?: number | null;
+  model_count?: number | null;
   jobs?: JobSummary[];
   job?: JobSummary;
   jobs_revision?: number;
@@ -110,7 +140,7 @@ interface StructuredPayload {
   error?: string | null;
 }
 
-const app = new App({ name: "CLIProxy Playground", version: "1.1.2" }, {});
+const app = new App({ name: "CLIProxy Playground", version: "1.2.0" }, {});
 
 let allModels: ModelInfoItem[] = [];
 let modelById = new Map<string, ModelInfoItem>();
@@ -154,9 +184,35 @@ let isRunning = false;
 let canAttachContext = false;
 let canSendMessage = false;
 
+let connectionState: ConnectionStateData | null = null;
+let connectionPanelOpen = false;
+let connectionSaving = false;
+let lastLoadError: string | null = null;
+let editingEndpointId: string | null = null;
+let endpointTestResults = new Map<string, { ok: boolean; text: string }>();
+
 const elModelCount = document.getElementById("model-count")!;
 const elBtnToggleCatalog = document.getElementById("btn-toggle-catalog") as HTMLButtonElement;
+const elBtnConnection = document.getElementById("btn-connection") as HTMLButtonElement;
+const elConnDot = document.getElementById("conn-dot")!;
+const elConnLabel = document.getElementById("conn-label")!;
 const elBtnRefresh = document.getElementById("btn-refresh") as HTMLButtonElement;
+const elConnectionPanel = document.getElementById("connection-panel")!;
+const elConnActiveBadge = document.getElementById("conn-active-badge")!;
+const elConnActiveLatency = document.getElementById("conn-active-latency")!;
+const elConnActiveUrl = document.getElementById("conn-active-url")!;
+const elConnFallbackNote = document.getElementById("conn-fallback-note")!;
+const elBtnConnReprobe = document.getElementById("btn-conn-reprobe") as HTMLButtonElement;
+const elBtnConnClose = document.getElementById("btn-conn-close") as HTMLButtonElement;
+const elConnModePills = document.getElementById("conn-mode-pills")!;
+const elConnEndpointsList = document.getElementById("conn-endpoints-list")!;
+const elConnFormTitle = document.getElementById("conn-form-title")!;
+const elConnInputName = document.getElementById("conn-input-name") as HTMLInputElement;
+const elConnInputUrl = document.getElementById("conn-input-url") as HTMLInputElement;
+const elConnFormStatus = document.getElementById("conn-form-status")!;
+const elBtnConnTest = document.getElementById("btn-conn-test") as HTMLButtonElement;
+const elBtnConnCancelEdit = document.getElementById("btn-conn-cancel-edit") as HTMLButtonElement;
+const elBtnConnSubmit = document.getElementById("btn-conn-submit") as HTMLButtonElement;
 const elViewTabs = document.getElementById("view-tabs")!;
 const elTabPlayground = document.getElementById("tab-playground") as HTMLButtonElement;
 const elTabImage = document.getElementById("tab-image") as HTMLButtonElement;
@@ -1796,6 +1852,479 @@ function scheduleNextJobPoll(): void {
   }, delayMs);
 }
 
+function setConnFormStatus(text: string, tone: "normal" | "ok" | "err" = "normal"): void {
+  elConnFormStatus.textContent = text;
+  elConnFormStatus.className = tone === "normal" ? "status-text" : `status-text ${tone}`;
+}
+
+function resetConnForm(): void {
+  editingEndpointId = null;
+  elConnFormTitle.textContent = "新增自訂端點（例如家中內網 IP）";
+  elConnInputName.value = "";
+  elConnInputUrl.value = "";
+  elBtnConnSubmit.textContent = "新增端點";
+  elBtnConnCancelEdit.classList.add("hidden");
+  setConnFormStatus("API Key 沿用 mcp_config.json，不會傳到前端");
+}
+
+function startEditEndpoint(ep: EndpointProfileItem): void {
+  editingEndpointId = ep.id;
+  elConnFormTitle.textContent = `編輯端點：${ep.name}`;
+  elConnInputName.value = ep.name;
+  elConnInputUrl.value = ep.base_url;
+  elBtnConnSubmit.textContent = "更新端點";
+  elBtnConnCancelEdit.classList.remove("hidden");
+  setConnFormStatus("修改完成後點擊「更新端點」即時套用");
+  elConnInputUrl.focus();
+}
+
+function getCurrentConnectionOrDefault(): ConnectionStateData {
+  return (
+    connectionState || {
+      env_base_url: "",
+      mode: "env",
+      active_endpoint_id: null,
+      auto_lan_endpoint_id: null,
+      endpoints: [],
+      resolved: null,
+    }
+  );
+}
+
+function renderConnectionUI(): void {
+  const conn = getCurrentConnectionOrDefault();
+  const resolved = conn.resolved;
+
+  elBtnConnection.classList.toggle("open", connectionPanelOpen);
+  elConnectionPanel.classList.toggle("hidden", !connectionPanelOpen || isInlineCompareMode);
+
+  let pillText = "預設";
+  let tone: "" | "lan" | "fallback" | "error" = "";
+  if (lastLoadError) {
+    tone = "error";
+    pillText = resolved?.label || "連線異常";
+  } else if (resolved) {
+    if (resolved.source === "auto_lan") {
+      tone = "lan";
+      pillText = "自動·內網";
+    } else if (resolved.source === "auto_fallback") {
+      tone = "fallback";
+      pillText = "自動·外網";
+    } else if (resolved.source === "manual") {
+      tone = "lan";
+      pillText = resolved.label || "自訂";
+    } else {
+      tone = "";
+      pillText = "預設";
+    }
+  }
+
+  elConnDot.className = tone ? `conn-dot ${tone}` : "conn-dot";
+  elConnLabel.textContent = pillText;
+  const tooltipParts = [resolved?.label || "預設 (ENV)"];
+  if (resolved?.base_url) tooltipParts.push(resolved.base_url);
+  if (typeof resolved?.latency_ms === "number") tooltipParts.push(`${resolved.latency_ms} ms`);
+  if (resolved?.fallback_reason) tooltipParts.push(`內網略過：${resolved.fallback_reason}`);
+  elBtnConnection.title = tooltipParts.join(" · ");
+
+  // Active header inside panel
+  elConnActiveBadge.className = tone ? `conn-state-badge ${tone}` : "conn-state-badge";
+  elConnActiveBadge.textContent = resolved?.label || "預設 (ENV)";
+  if (typeof resolved?.latency_ms === "number") {
+    elConnActiveLatency.textContent = `${resolved.latency_ms} ms`;
+    elConnActiveLatency.classList.remove("hidden");
+  } else {
+    elConnActiveLatency.classList.add("hidden");
+  }
+  elConnActiveUrl.textContent = resolved?.base_url || conn.env_base_url || "(未設定 CLIPROXY_BASE_URL)";
+  if (resolved?.source === "auto_fallback" && resolved.fallback_reason) {
+    elConnFallbackNote.textContent = `內網探測未通過（${resolved.fallback_reason}），已自動使用外網預設`;
+    elConnFallbackNote.classList.remove("hidden");
+  } else {
+    elConnFallbackNote.classList.add("hidden");
+  }
+
+  // Mode pills
+  for (const btn of elConnModePills.querySelectorAll<HTMLButtonElement>(".pill")) {
+    btn.classList.toggle("active", btn.dataset.mode === conn.mode);
+    btn.disabled = connectionSaving;
+  }
+
+  // Endpoints list
+  elConnEndpointsList.innerHTML = "";
+
+  // 1. Read-only ENV baseline row
+  const envIsActive =
+    !resolved || resolved.source === "env" || resolved.source === "auto_fallback";
+  const envRow = document.createElement("div");
+  envRow.className = envIsActive ? "conn-ep-row active" : "conn-ep-row";
+
+  const envMain = document.createElement("div");
+  envMain.className = "conn-ep-main";
+
+  const envInfo = document.createElement("div");
+  envInfo.className = "conn-ep-info";
+  const envNameRow = document.createElement("div");
+  envNameRow.className = "conn-ep-name-row";
+  const envName = document.createElement("span");
+  envName.className = "conn-ep-name";
+  envName.textContent = "環境變數預設 (ENV)";
+  envNameRow.appendChild(envName);
+  if (envIsActive) {
+    const tag = document.createElement("span");
+    tag.className = "conn-ep-tag";
+    tag.textContent = resolved?.source === "auto_fallback" ? "自動退回使用中" : "使用中";
+    envNameRow.appendChild(tag);
+  }
+  const envUrlEl = document.createElement("div");
+  envUrlEl.className = "conn-url";
+  envUrlEl.textContent = conn.env_base_url || "(未設定)";
+  envInfo.append(envNameRow, envUrlEl);
+
+  const envActions = document.createElement("div");
+  envActions.className = "conn-ep-actions";
+  if (conn.mode !== "env") {
+    const btnUseEnv = document.createElement("button");
+    btnUseEnv.type = "button";
+    btnUseEnv.className = "btn btn-xs";
+    btnUseEnv.textContent = "切換使用";
+    btnUseEnv.disabled = connectionSaving;
+    btnUseEnv.addEventListener("click", () => {
+      void saveConnectionSettings({
+        mode: "env",
+        endpoints: conn.endpoints,
+        active_endpoint_id: conn.active_endpoint_id ?? null,
+        auto_lan_endpoint_id: conn.auto_lan_endpoint_id ?? null,
+      });
+    });
+    envActions.appendChild(btnUseEnv);
+  }
+  if (conn.env_base_url) {
+    const btnTestEnv = document.createElement("button");
+    btnTestEnv.type = "button";
+    btnTestEnv.className = "btn btn-ghost btn-xs";
+    btnTestEnv.textContent = "測試";
+    btnTestEnv.addEventListener("click", () => {
+      void testEndpointUrl(conn.env_base_url, "__env__", btnTestEnv);
+    });
+    envActions.appendChild(btnTestEnv);
+  }
+  envMain.append(envInfo, envActions);
+  envRow.appendChild(envMain);
+
+  const envTest = endpointTestResults.get("__env__");
+  if (envTest) {
+    const resEl = document.createElement("div");
+    resEl.className = `conn-test-result ${envTest.ok ? "ok" : "err"}`;
+    resEl.textContent = envTest.text;
+    envRow.appendChild(resEl);
+  }
+  elConnEndpointsList.appendChild(envRow);
+
+  // 2. Custom endpoints
+  const effectiveAutoId =
+    conn.auto_lan_endpoint_id || (conn.endpoints.length > 0 ? conn.endpoints[0].id : null);
+
+  for (const ep of conn.endpoints) {
+    const isResolved = resolved?.endpoint_id === ep.id;
+    const isAutoPriority = effectiveAutoId === ep.id;
+
+    const row = document.createElement("div");
+    row.className = isResolved ? "conn-ep-row active" : "conn-ep-row";
+
+    const main = document.createElement("div");
+    main.className = "conn-ep-main";
+
+    const info = document.createElement("div");
+    info.className = "conn-ep-info";
+    const nameRow = document.createElement("div");
+    nameRow.className = "conn-ep-name-row";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "conn-ep-name";
+    nameEl.textContent = ep.name;
+    nameRow.appendChild(nameEl);
+
+    if (isResolved) {
+      const tag = document.createElement("span");
+      tag.className = "conn-ep-tag";
+      tag.textContent = "使用中";
+      nameRow.appendChild(tag);
+    }
+    if (isAutoPriority) {
+      const lanTag = document.createElement("span");
+      lanTag.className = "conn-ep-tag lan-priority";
+      lanTag.textContent = "自動優先內網";
+      nameRow.appendChild(lanTag);
+    }
+
+    const urlEl = document.createElement("div");
+    urlEl.className = "conn-url";
+    urlEl.textContent = ep.base_url;
+    info.append(nameRow, urlEl);
+
+    const actions = document.createElement("div");
+    actions.className = "conn-ep-actions";
+
+    if (!(conn.mode === "manual" && conn.active_endpoint_id === ep.id)) {
+      const btnUse = document.createElement("button");
+      btnUse.type = "button";
+      btnUse.className = "btn btn-xs";
+      btnUse.textContent = "切換";
+      btnUse.title = "手動固定使用此端點";
+      btnUse.disabled = connectionSaving;
+      btnUse.addEventListener("click", () => {
+        void saveConnectionSettings({
+          mode: "manual",
+          endpoints: conn.endpoints,
+          active_endpoint_id: ep.id,
+          auto_lan_endpoint_id: conn.auto_lan_endpoint_id ?? ep.id,
+        });
+      });
+      actions.appendChild(btnUse);
+    }
+
+    if (!(conn.mode === "auto" && isAutoPriority)) {
+      const btnAuto = document.createElement("button");
+      btnAuto.type = "button";
+      btnAuto.className = "btn btn-ghost btn-xs";
+      btnAuto.textContent = "設為優先";
+      btnAuto.title = "啟用自動模式並優先探測此內網端點";
+      btnAuto.disabled = connectionSaving;
+      btnAuto.addEventListener("click", () => {
+        void saveConnectionSettings({
+          mode: "auto",
+          endpoints: conn.endpoints,
+          active_endpoint_id: conn.active_endpoint_id ?? ep.id,
+          auto_lan_endpoint_id: ep.id,
+        });
+      });
+      actions.appendChild(btnAuto);
+    }
+
+    const btnTest = document.createElement("button");
+    btnTest.type = "button";
+    btnTest.className = "btn btn-ghost btn-xs";
+    btnTest.textContent = "測試";
+    btnTest.addEventListener("click", () => {
+      void testEndpointUrl(ep.base_url, ep.id, btnTest);
+    });
+
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "btn btn-ghost btn-xs";
+    btnEdit.textContent = "編輯";
+    btnEdit.disabled = connectionSaving;
+    btnEdit.addEventListener("click", () => startEditEndpoint(ep));
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-ghost btn-xs";
+    btnDel.textContent = "刪除";
+    btnDel.disabled = connectionSaving;
+    btnDel.addEventListener("click", () => {
+      const remaining = conn.endpoints.filter((item) => item.id !== ep.id);
+      const nextActive =
+        conn.active_endpoint_id === ep.id ? remaining[0]?.id ?? null : conn.active_endpoint_id ?? null;
+      const nextAuto =
+        conn.auto_lan_endpoint_id === ep.id ? remaining[0]?.id ?? null : conn.auto_lan_endpoint_id ?? null;
+      const nextMode: ConnectionMode =
+        remaining.length === 0 ? "env" : conn.mode;
+      if (editingEndpointId === ep.id) resetConnForm();
+      endpointTestResults.delete(ep.id);
+      void saveConnectionSettings({
+        mode: nextMode,
+        endpoints: remaining,
+        active_endpoint_id: nextActive,
+        auto_lan_endpoint_id: nextAuto,
+      });
+    });
+
+    actions.append(btnTest, btnEdit, btnDel);
+    main.append(info, actions);
+    row.appendChild(main);
+
+    const epTest = endpointTestResults.get(ep.id);
+    if (epTest) {
+      const resEl = document.createElement("div");
+      resEl.className = `conn-test-result ${epTest.ok ? "ok" : "err"}`;
+      resEl.textContent = epTest.text;
+      row.appendChild(resEl);
+    }
+
+    elConnEndpointsList.appendChild(row);
+  }
+}
+
+async function saveConnectionSettings(next: {
+  mode: ConnectionMode;
+  endpoints: EndpointProfileItem[];
+  active_endpoint_id: string | null;
+  auto_lan_endpoint_id: string | null;
+}): Promise<boolean> {
+  if (connectionSaving) return false;
+  connectionSaving = true;
+  elBtnConnSubmit.disabled = true;
+  elBtnConnReprobe.disabled = true;
+  setConnFormStatus("正在套用連線設定並載入模型...");
+  renderConnectionUI();
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_connection",
+      arguments: next,
+    });
+    const { payload, errorText } = extractToolPayload(res);
+    if (errorText) {
+      setConnFormStatus(`儲存失敗：${errorText}`, "err");
+      return false;
+    }
+    applyPayload(payload);
+    if (payload?.error) {
+      setConnFormStatus(`已切換，但讀取模型失敗：${payload.error}`, "err");
+    } else {
+      const resolvedLabel = payload?.connection?.resolved?.label || "已更新";
+      setConnFormStatus(`已套用（${resolvedLabel}，載入 ${allModels.length} 個模型）`, "ok");
+    }
+    return true;
+  } catch (err) {
+    setConnFormStatus(
+      `儲存失敗：${err instanceof Error ? err.message : String(err)}`,
+      "err"
+    );
+    return false;
+  } finally {
+    connectionSaving = false;
+    elBtnConnSubmit.disabled = false;
+    elBtnConnReprobe.disabled = false;
+    renderConnectionUI();
+  }
+}
+
+async function testEndpointUrl(
+  rawUrl: string,
+  resultKey?: string,
+  triggerBtn?: HTMLButtonElement
+): Promise<void> {
+  const url = rawUrl.trim();
+  if (!url) {
+    setConnFormStatus("請先輸入要測試的 API URL", "err");
+    elConnInputUrl.focus();
+    return;
+  }
+
+  const prevLabel = triggerBtn?.textContent || "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "測試中...";
+  } else {
+    setConnFormStatus("正在測試連線...");
+  }
+
+  try {
+    const res = await app.callServerTool({
+      name: "app_test_endpoint",
+      arguments: { base_url: url },
+    });
+    const { payload, errorText } = extractToolPayload(res);
+    if (errorText) {
+      const msg = `✕ 測試失敗：${errorText}`;
+      if (resultKey) {
+        endpointTestResults.set(resultKey, { ok: false, text: msg });
+        renderConnectionUI();
+      } else {
+        setConnFormStatus(msg, "err");
+      }
+      return;
+    }
+    const ok = Boolean(payload?.ok);
+    const ms = typeof payload?.latency_ms === "number" ? `${payload.latency_ms} ms` : "";
+    const count = typeof payload?.model_count === "number" ? `${payload.model_count} 個模型` : "";
+    const msg = ok
+      ? `✓ 連線成功${ms ? ` · ${ms}` : ""}${count ? ` · ${count}` : ""}`
+      : `✕ ${payload?.error || "連線失敗"}`;
+
+    if (resultKey) {
+      endpointTestResults.set(resultKey, { ok, text: msg });
+      renderConnectionUI();
+    } else {
+      if (ok && payload?.normalized_url) {
+        elConnInputUrl.value = payload.normalized_url;
+      }
+      setConnFormStatus(msg, ok ? "ok" : "err");
+    }
+  } catch (err) {
+    const msg = `✕ ${err instanceof Error ? err.message : String(err)}`;
+    if (resultKey) {
+      endpointTestResults.set(resultKey, { ok: false, text: msg });
+      renderConnectionUI();
+    } else {
+      setConnFormStatus(msg, "err");
+    }
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevLabel;
+    }
+  }
+}
+
+async function handleSubmitEndpointForm(): Promise<void> {
+  const rawUrl = elConnInputUrl.value.trim();
+  if (!rawUrl) {
+    setConnFormStatus("請輸入 API URL（例如 http://192.168.1.50:8317/v1）", "err");
+    elConnInputUrl.focus();
+    return;
+  }
+  const rawName = elConnInputName.value.trim();
+  const conn = getCurrentConnectionOrDefault();
+
+  let nextEndpoints: EndpointProfileItem[];
+  let nextAutoId = conn.auto_lan_endpoint_id ?? null;
+  let nextActiveId = conn.active_endpoint_id ?? null;
+  const nextMode: ConnectionMode = conn.mode;
+
+  if (editingEndpointId) {
+    nextEndpoints = conn.endpoints.map((ep) =>
+      ep.id === editingEndpointId
+        ? { id: ep.id, name: rawName || ep.name, base_url: rawUrl }
+        : ep
+    );
+  } else {
+    const newId = `ep-${Date.now().toString(36).slice(-6)}`;
+    nextEndpoints = [
+      ...conn.endpoints,
+      { id: newId, name: rawName, base_url: rawUrl },
+    ];
+    if (!nextAutoId) nextAutoId = newId;
+    if (!nextActiveId) nextActiveId = newId;
+  }
+
+  const ok = await saveConnectionSettings({
+    mode: nextMode,
+    endpoints: nextEndpoints,
+    active_endpoint_id: nextActiveId,
+    auto_lan_endpoint_id: nextAutoId,
+  });
+  if (ok) {
+    const wasEditing = Boolean(editingEndpointId);
+    const savedStatusText = elConnFormStatus.textContent || "";
+    const savedStatusTone = elConnFormStatus.classList.contains("err")
+      ? "err"
+      : elConnFormStatus.classList.contains("ok")
+        ? "ok"
+        : "normal";
+    resetConnForm();
+    if (!wasEditing && nextMode === "env") {
+      setConnFormStatus(
+        "已新增端點！點上方「自動（內網優先）」或「切換」即可立即啟用",
+        "ok"
+      );
+    } else if (savedStatusText) {
+      setConnFormStatus(savedStatusText, savedStatusTone);
+    }
+  }
+}
+
 function applyPayload(payload: StructuredPayload | undefined): void {
   if (!payload) return;
 
@@ -1805,6 +2334,8 @@ function applyPayload(payload: StructuredPayload | undefined): void {
     elImagePanel.classList.add("hidden");
     elMonitorPanel.classList.add("hidden");
     elPlaygroundPanel.classList.add("hidden");
+    elConnectionPanel.classList.add("hidden");
+    elBtnConnection.classList.add("hidden");
     elBtnRefresh.classList.add("hidden");
     elBtnToggleCatalog.classList.add("hidden");
     elInlineBanner.classList.remove("hidden");
@@ -1822,6 +2353,8 @@ function applyPayload(payload: StructuredPayload | undefined): void {
     elImagePanel.classList.add("hidden");
     elMonitorPanel.classList.add("hidden");
     elPlaygroundPanel.classList.add("hidden");
+    elConnectionPanel.classList.add("hidden");
+    elBtnConnection.classList.add("hidden");
     elBtnRefresh.classList.add("hidden");
     elBtnToggleCatalog.classList.add("hidden");
     elInlineBanner.classList.remove("hidden");
@@ -1836,12 +2369,19 @@ function applyPayload(payload: StructuredPayload | undefined): void {
 
   isInlineCompareMode = false;
   elViewTabs.classList.remove("hidden");
+  elBtnConnection.classList.remove("hidden");
   elBtnRefresh.classList.remove("hidden");
   elInlineBanner.classList.add("hidden");
   elPlaygroundPanel.classList.toggle("hidden", activeTab !== "playground");
   elResults.classList.toggle("hidden", activeTab !== "playground");
   elImagePanel.classList.toggle("hidden", activeTab !== "image");
   elMonitorPanel.classList.toggle("hidden", activeTab !== "monitor");
+
+  lastLoadError = payload.error || null;
+  if (payload.connection) {
+    connectionState = payload.connection;
+  }
+  renderConnectionUI();
 
   if (payload.default_protocol === "anthropic" || payload.default_protocol === "openai") {
     defaultProtocol = payload.default_protocol;
@@ -1950,13 +2490,16 @@ function extractToolPayload(res: unknown): { payload?: StructuredPayload; errorT
   return { errorText: "工具回傳格式缺少 structuredContent 與 JSON content" };
 }
 
-async function refreshModels(): Promise<void> {
+async function refreshModels(forceProbe = false): Promise<void> {
   elBtnRefresh.disabled = true;
-  elStatusText.textContent = "正在從 CLIProxy 取得模型清單...";
+  elBtnConnReprobe.disabled = true;
+  elStatusText.textContent = forceProbe
+    ? "正在重新偵測連線並取得模型清單..."
+    : "正在從 CLIProxy 取得模型清單...";
   try {
     const res = await app.callServerTool({
       name: "app_get_state",
-      arguments: {},
+      arguments: forceProbe ? { force_probe: true } : {},
     });
     const { payload, errorText } = extractToolPayload(res);
     if (errorText) {
@@ -1964,11 +2507,14 @@ async function refreshModels(): Promise<void> {
       return;
     }
     applyPayload(payload);
-    elStatusText.textContent = `已更新 ${allModels.length} 個模型`;
+    if (!payload?.error) {
+      elStatusText.textContent = `已更新 ${allModels.length} 個模型`;
+    }
   } catch (err) {
     elStatusText.textContent = `更新失敗：${err instanceof Error ? err.message : String(err)}`;
   } finally {
     elBtnRefresh.disabled = false;
+    elBtnConnReprobe.disabled = false;
   }
 }
 
@@ -2069,7 +2615,59 @@ elBtnRefresh.addEventListener("click", () => {
   if (activeTab === "monitor") {
     void pollJobsNow();
   } else {
-    void refreshModels();
+    void refreshModels(true);
+  }
+});
+
+elBtnConnection.addEventListener("click", () => {
+  connectionPanelOpen = !connectionPanelOpen;
+  renderConnectionUI();
+});
+
+elBtnConnClose.addEventListener("click", () => {
+  connectionPanelOpen = false;
+  renderConnectionUI();
+});
+
+elBtnConnReprobe.addEventListener("click", () => {
+  void refreshModels(true);
+});
+
+elConnModePills.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>(".pill");
+  const mode = btn?.dataset.mode as ConnectionMode | undefined;
+  if (!mode || connectionSaving) return;
+  const conn = getCurrentConnectionOrDefault();
+  if ((mode === "auto" || mode === "manual") && conn.endpoints.length === 0) {
+    setConnFormStatus("請先在下方新增至少一個自訂端點（例如家中內網 IP）", "err");
+    elConnInputUrl.focus();
+    return;
+  }
+  if (mode === conn.mode) return;
+  void saveConnectionSettings({
+    mode,
+    endpoints: conn.endpoints,
+    active_endpoint_id: conn.active_endpoint_id ?? conn.endpoints[0]?.id ?? null,
+    auto_lan_endpoint_id: conn.auto_lan_endpoint_id ?? conn.endpoints[0]?.id ?? null,
+  });
+});
+
+elBtnConnTest.addEventListener("click", () => {
+  void testEndpointUrl(elConnInputUrl.value, undefined, elBtnConnTest);
+});
+
+elBtnConnCancelEdit.addEventListener("click", () => {
+  resetConnForm();
+});
+
+elBtnConnSubmit.addEventListener("click", () => {
+  void handleSubmitEndpointForm();
+});
+
+elConnInputUrl.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void handleSubmitEndpointForm();
   }
 });
 

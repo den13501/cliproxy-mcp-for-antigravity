@@ -6,9 +6,11 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
+import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
@@ -21,6 +23,12 @@ from cliproxy_mcp.client import (
     ModelInfo,
     ModelResponse,
 )
+from cliproxy_mcp.connection import (
+    ConnectionResolver,
+    ResolvedEndpoint,
+    probe_endpoint,
+    redact_url_userinfo,
+)
 from cliproxy_mcp.images import (
     MAX_REFERENCE_IMAGES,
     MAX_TOTAL_IMAGE_BYTES,
@@ -29,7 +37,11 @@ from cliproxy_mcp.images import (
     load_reference_files,
 )
 from cliproxy_mcp.jobs import ReviewJob, ReviewJobManager
-from cliproxy_mcp.preferences import Preferences, PreferencesStore
+from cliproxy_mcp.preferences import (
+    ConnectionPreferences,
+    Preferences,
+    PreferencesStore,
+)
 from cliproxy_mcp.workspace import READONLY_TOOL_SPECS, WorkspaceSandbox
 
 APP_URI = "ui://cliproxy/app.html"
@@ -65,7 +77,9 @@ MAX_CONCURRENT_MODEL_CALLS = 4
 mcp = MCPServer("cliproxy")
 _review_jobs = ReviewJobManager()
 _image_registry = ImageRegistry()
+_connection_resolver = ConnectionResolver()
 _model_call_semaphore: asyncio.Semaphore | None = None
+_T = TypeVar("_T")
 
 
 def _get_model_semaphore() -> asyncio.Semaphore:
@@ -116,12 +130,59 @@ def _format_image_summary(
     return "\n".join(lines)
 
 
-def _get_client() -> CLIProxyClient:
-    return CLIProxyClient(CLIProxyConfig.from_env())
-
-
 def _get_prefs_store() -> PreferencesStore:
     return PreferencesStore()
+
+
+async def _resolve_runtime_context(
+    *,
+    force_probe: bool = False,
+) -> tuple[CLIProxyConfig, CLIProxyConfig, Preferences, ResolvedEndpoint]:
+    env_config = CLIProxyConfig.from_env()
+    prefs = await asyncio.to_thread(_get_prefs_store().load)
+    active_config, resolved = await _connection_resolver.resolve(
+        env_config,
+        prefs.connection,
+        force_probe=force_probe,
+    )
+    return active_config, env_config, prefs, resolved
+
+
+async def _run_with_auto_fallback(
+    active_config: CLIProxyConfig,
+    env_config: CLIProxyConfig,
+    prefs: Preferences,
+    resolved: ResolvedEndpoint,
+    call: Callable[[CLIProxyClient], Awaitable[_T]],
+) -> tuple[_T, ResolvedEndpoint]:
+    client = CLIProxyClient(active_config)
+    try:
+        return await call(client), resolved
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        if resolved.source != "auto_lan":
+            raise
+        fallback_config, fallback_resolved = _connection_resolver.mark_auto_lan_failed(
+            env_config,
+            prefs.connection,
+            reason="內網連線失敗，已自動切換外網",
+        )
+        fallback_client = CLIProxyClient(fallback_config)
+        return await call(fallback_client), fallback_resolved
+
+
+def _build_connection_payload(
+    env_base_url: str,
+    conn_prefs: ConnectionPreferences,
+    resolved: ResolvedEndpoint | None,
+) -> dict[str, Any]:
+    return {
+        "env_base_url": redact_url_userinfo(env_base_url),
+        "mode": conn_prefs.mode,
+        "active_endpoint_id": conn_prefs.active_endpoint_id,
+        "auto_lan_endpoint_id": conn_prefs.auto_lan_endpoint_id,
+        "endpoints": [ep.to_dict() for ep in conn_prefs.endpoints],
+        "resolved": resolved.to_dict() if resolved is not None else None,
+    }
 
 
 def _format_token_count(val: int | None) -> str | None:
@@ -197,9 +258,7 @@ async def _run_targets_structured(
         raise CLIProxyError(
             f"Too many models requested ({len(targets)}); maximum per call is {MAX_COMPARE_TARGETS}."
         )
-    config = CLIProxyConfig.from_env()
-    client = CLIProxyClient(config)
-    prefs = _get_prefs_store().load()
+    config, env_config, prefs, resolved = await _resolve_runtime_context()
     sem = _get_model_semaphore()
 
     async def _query_one(target: dict[str, Any]) -> dict[str, Any]:
@@ -223,14 +282,20 @@ async def _run_targets_structured(
                 ),
             )
             async with sem:
-                resp = await client.chat(
-                    [{"role": "user", "content": prompt}],
-                    model=model_id,
-                    system_prompt=system_prompt,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    reasoning_effort=effort,
-                    protocol=protocol,
+                resp, _ = await _run_with_auto_fallback(
+                    config,
+                    env_config,
+                    prefs,
+                    resolved,
+                    lambda c: c.chat(
+                        [{"role": "user", "content": prompt}],
+                        model=model_id,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        reasoning_effort=effort,
+                        protocol=protocol,
+                    ),
                 )
             elapsed = round(time.perf_counter() - start, 2)
             return {
@@ -272,24 +337,42 @@ def _format_comparison_markdown(results: list[dict[str, Any]]) -> str:
     return "\n\n---\n\n".join(blocks)
 
 
-async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
+async def _load_playground_state(
+    prompt: str = "",
+    *,
+    force_probe: bool = False,
+) -> dict[str, Any]:
     try:
         prefs = await asyncio.to_thread(_get_prefs_store().load)
     except Exception:
         prefs = Preferences()
     jobs = [j.to_list_item_dict() for j in _review_jobs.list_jobs()]
     recent_images = _image_registry.recent()
+    env_base_url = os.environ.get("CLIPROXY_BASE_URL", "").strip()
+    resolved: ResolvedEndpoint | None = None
     try:
-        config = CLIProxyConfig.from_env()
-        client = CLIProxyClient(config)
-        model_infos = await client.list_model_details()
+        env_config = CLIProxyConfig.from_env()
+        env_base_url = env_config.base_url
+        active_config, resolved = await _connection_resolver.resolve(
+            env_config,
+            prefs.connection,
+            force_probe=force_probe,
+        )
+        model_infos, resolved = await _run_with_auto_fallback(
+            active_config,
+            env_config,
+            prefs,
+            resolved,
+            lambda c: c.list_model_details(),
+        )
         return {
             "mode": "playground",
             "models": [m.to_dict() for m in model_infos],
-            "default_model": config.default_model,
-            "default_image_model": config.default_image_model,
-            "default_protocol": config.default_protocol,
+            "default_model": active_config.default_model,
+            "default_image_model": active_config.default_image_model,
+            "default_protocol": active_config.default_protocol,
             "preferences": prefs.to_dict(),
+            "connection": _build_connection_payload(env_base_url, prefs.connection, resolved),
             "jobs": jobs,
             "jobs_revision": _review_jobs.revision,
             "recent_images": recent_images,
@@ -304,6 +387,7 @@ async def _load_playground_state(prompt: str = "") -> dict[str, Any]:
             "default_image_model": os.environ.get("CLIPROXY_DEFAULT_IMAGE_MODEL", "gpt-image-2.6").strip(),
             "default_protocol": os.environ.get("CLIPROXY_PROTOCOL", "openai").strip(),
             "preferences": prefs.to_dict(),
+            "connection": _build_connection_payload(env_base_url, prefs.connection, resolved),
             "jobs": jobs,
             "jobs_revision": _review_jobs.revision,
             "recent_images": recent_images,
@@ -337,8 +421,14 @@ async def list_models(filter: str | None = None) -> str:
     Args:
         filter: Optional case-insensitive substring to filter model IDs (e.g. "gpt", "astra", "claude").
     """
-    client = _get_client()
-    infos = await client.list_model_details(filter_text=filter)
+    active_config, env_config, prefs, resolved = await _resolve_runtime_context()
+    infos, _ = await _run_with_auto_fallback(
+        active_config,
+        env_config,
+        prefs,
+        resolved,
+        lambda c: c.list_model_details(filter_text=filter),
+    )
     if not infos:
         suffix = f" matching {filter!r}" if filter else ""
         return f"No models found{suffix}."
@@ -494,8 +584,7 @@ async def ask_model(
     full_prompt = await asyncio.to_thread(
         _attach_workspace_files, prompt, workspace_dir, file_paths
     )
-    config = CLIProxyConfig.from_env()
-    prefs = _get_prefs_store().load()
+    config, env_config, prefs, resolved = await _resolve_runtime_context()
     target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
         model,
         config,
@@ -519,17 +608,22 @@ async def ask_model(
     attached_trace = [f"read_file({p})" for p in (file_paths or [])]
     job.update_progress(1, "streaming", attached_trace)
 
-    client = CLIProxyClient(config)
     try:
-        resp = await client.chat(
-            [{"role": "user", "content": full_prompt}],
-            model=target_model,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            max_tokens=resolved_max_tokens,
-            reasoning_effort=resolved_effort,
-            protocol=resolved_protocol,
-            on_chunk=job.append_chunk,
+        resp, _ = await _run_with_auto_fallback(
+            config,
+            env_config,
+            prefs,
+            resolved,
+            lambda c: c.chat(
+                [{"role": "user", "content": full_prompt}],
+                model=target_model,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=resolved_max_tokens,
+                reasoning_effort=resolved_effort,
+                protocol=resolved_protocol,
+                on_chunk=job.append_chunk,
+            ),
         )
         formatted = _format_response(resp, include_reasoning=include_reasoning)
         job.finish_success(formatted)
@@ -584,8 +678,7 @@ async def review_code(
         include_reasoning: Whether to include reasoning/thinking output in the final report.
     """
     sandbox = WorkspaceSandbox(workspace_dir)
-    config = CLIProxyConfig.from_env()
-    prefs = _get_prefs_store().load()
+    config, env_config, prefs, resolved = await _resolve_runtime_context()
     target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
         model,
         config,
@@ -614,9 +707,9 @@ async def review_code(
         max_steps=max_steps,
         focus=(focus or "").strip()[:160],
     )
-    client = CLIProxyClient(config)
-    try:
-        resp = await client.agentic_chat(
+
+    async def _run_agentic(client: CLIProxyClient) -> AgenticResponse:
+        return await client.agentic_chat(
             review_prompt,
             tools=READONLY_TOOL_SPECS,
             tool_executor=sandbox.execute_tool,
@@ -631,6 +724,21 @@ async def review_code(
             on_progress=job.update_progress,
             on_chunk=job.append_chunk,
         )
+
+    try:
+        try:
+            resp = await _run_agentic(CLIProxyClient(config))
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if resolved.source != "auto_lan":
+                raise
+            fallback_config, _ = _connection_resolver.mark_auto_lan_failed(
+                env_config,
+                prefs.connection,
+                reason="內網連線失敗，已自動切換外網",
+            )
+            if job.current_step > 1 or job.tool_trace:
+                raise
+            resp = await _run_agentic(CLIProxyClient(fallback_config))
         formatted = _format_agentic_response(resp, include_reasoning=include_reasoning)
         job.finish_success(formatted)
         return formatted
@@ -680,8 +788,7 @@ async def start_review_code(
         include_reasoning: Whether to include reasoning/thinking output in the final report.
     """
     sandbox = WorkspaceSandbox(workspace_dir)
-    config = CLIProxyConfig.from_env()
-    prefs = _get_prefs_store().load()
+    config, env_config, prefs, resolved = await _resolve_runtime_context()
     target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
         model,
         config,
@@ -702,22 +809,36 @@ async def start_review_code(
     )
 
     async def _runner(job: ReviewJob) -> str:
-        client = CLIProxyClient(config)
-        resp = await client.agentic_chat(
-            review_prompt,
-            tools=READONLY_TOOL_SPECS,
-            tool_executor=sandbox.execute_tool,
-            model=target_model,
-            system_prompt=REVIEW_SYSTEM_PROMPT,
-            max_tokens=resolved_max_tokens,
-            reasoning_effort=resolved_effort,
-            explore_reasoning_effort=resolved_explore,
-            protocol=resolved_protocol,
-            max_steps=max_steps,
-            time_budget_seconds=time_budget_seconds,
-            on_progress=job.update_progress,
-            on_chunk=job.append_chunk,
-        )
+        async def _run_agentic(client: CLIProxyClient) -> AgenticResponse:
+            return await client.agentic_chat(
+                review_prompt,
+                tools=READONLY_TOOL_SPECS,
+                tool_executor=sandbox.execute_tool,
+                model=target_model,
+                system_prompt=REVIEW_SYSTEM_PROMPT,
+                max_tokens=resolved_max_tokens,
+                reasoning_effort=resolved_effort,
+                explore_reasoning_effort=resolved_explore,
+                protocol=resolved_protocol,
+                max_steps=max_steps,
+                time_budget_seconds=time_budget_seconds,
+                on_progress=job.update_progress,
+                on_chunk=job.append_chunk,
+            )
+
+        try:
+            resp = await _run_agentic(CLIProxyClient(config))
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if resolved.source != "auto_lan":
+                raise
+            fallback_config, _ = _connection_resolver.mark_auto_lan_failed(
+                env_config,
+                prefs.connection,
+                reason="內網連線失敗，已自動切換外網",
+            )
+            if job.current_step > 1 or job.tool_trace:
+                raise
+            resp = await _run_agentic(CLIProxyClient(fallback_config))
         return _format_agentic_response(resp, include_reasoning=include_reasoning)
 
     job = _review_jobs.start(
@@ -818,8 +939,7 @@ async def chat_with_model(
         protocol: API protocol to use ("auto", "openai", or "anthropic").
         include_reasoning: Whether to include reasoning/thinking output when returned.
     """
-    config = CLIProxyConfig.from_env()
-    prefs = _get_prefs_store().load()
+    config, env_config, prefs, resolved = await _resolve_runtime_context()
     target_model, resolved_protocol, resolved_effort, resolved_max_tokens = _resolve_call_options(
         model,
         config,
@@ -847,17 +967,22 @@ async def chat_with_model(
     )
     job.update_progress(1, "streaming", [])
 
-    client = CLIProxyClient(config)
     try:
-        resp = await client.chat(
-            messages,
-            model=target_model,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            max_tokens=resolved_max_tokens,
-            reasoning_effort=resolved_effort,
-            protocol=resolved_protocol,
-            on_chunk=job.append_chunk,
+        resp, _ = await _run_with_auto_fallback(
+            config,
+            env_config,
+            prefs,
+            resolved,
+            lambda c: c.chat(
+                messages,
+                model=target_model,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=resolved_max_tokens,
+                reasoning_effort=resolved_effort,
+                protocol=resolved_protocol,
+                on_chunk=job.append_chunk,
+            ),
         )
         formatted = _format_response(resp, include_reasoning=include_reasoning)
         job.finish_success(formatted)
@@ -940,9 +1065,9 @@ async def open_playground(prompt: str | None = None) -> CallToolResult:
 
 
 @mcp.tool(meta=APP_ONLY_META)
-async def app_get_state() -> CallToolResult:
-    """App-only tool: reload available models, metadata, and saved preferences."""
-    state = await _load_playground_state()
+async def app_get_state(force_probe: bool = False) -> CallToolResult:
+    """App-only tool: reload available models, connection state, metadata, and saved preferences."""
+    state = await _load_playground_state(force_probe=force_probe)
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(state, ensure_ascii=False))],
         structured_content=state,
@@ -956,11 +1081,51 @@ async def app_save_preferences(
 ) -> CallToolResult:
     """App-only tool: persist pinned models and per-model protocol/thinking preferences."""
     store = _get_prefs_store()
-    sanitized = Preferences.from_dict(
-        {"pinned_models": pinned_models, "model_settings": model_settings}
-    )
-    saved = await asyncio.to_thread(store.save, sanitized)
+    saved = await asyncio.to_thread(store.update_model_prefs, pinned_models, model_settings)
     payload = {"preferences": saved.to_dict()}
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structured_content=payload,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_save_connection(
+    mode: Literal["env", "manual", "auto"],
+    endpoints: list[dict[str, Any]],
+    active_endpoint_id: str | None = None,
+    auto_lan_endpoint_id: str | None = None,
+) -> CallToolResult:
+    """App-only tool: persist CLIProxy endpoint profiles & mode, then reload live models."""
+    try:
+        conn_prefs = ConnectionPreferences.from_dict(
+            {
+                "mode": mode,
+                "endpoints": endpoints,
+                "active_endpoint_id": active_endpoint_id,
+                "auto_lan_endpoint_id": auto_lan_endpoint_id,
+            },
+            strict=True,
+        )
+    except ValueError as exc:
+        raise CLIProxyError(str(exc)) from exc
+
+    store = _get_prefs_store()
+    await asyncio.to_thread(store.update_connection, conn_prefs)
+    _connection_resolver.invalidate()
+    state = await _load_playground_state(force_probe=True)
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(state, ensure_ascii=False))],
+        structured_content=state,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_test_endpoint(base_url: str) -> CallToolResult:
+    """App-only tool: probe a candidate CLIProxy base URL using the server's configured API key."""
+    api_key = os.environ.get("CLIPROXY_API_KEY", "").strip()
+    result = await probe_endpoint(base_url, api_key=api_key)
+    payload = result.to_dict()
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
         structured_content=payload,
@@ -1068,16 +1233,22 @@ async def generate_image(
         output_path: Optional image file path (.png/.jpg/.webp) or directory to save into. Defaults to `~/.gemini/config/cliproxy_images/`.
         overwrite: Allow overwriting an existing file at `output_path` (default: false for safety).
     """
-    client = _get_client()
+    active_config, env_config, prefs, resolved = await _resolve_runtime_context()
     start = time.perf_counter()
-    resp = await client.generate_image(
-        prompt,
-        model=model,
-        size=size,
-        quality=quality,
-        background=background,
-        output_format=output_format,
-        n=n,
+    resp, _ = await _run_with_auto_fallback(
+        active_config,
+        env_config,
+        prefs,
+        resolved,
+        lambda c: c.generate_image(
+            prompt,
+            model=model,
+            size=size,
+            quality=quality,
+            background=background,
+            output_format=output_format,
+            n=n,
+        ),
     )
     elapsed = time.perf_counter() - start
     saved_items = await asyncio.to_thread(
@@ -1142,19 +1313,25 @@ async def edit_image(
         mask_path=mask_path,
     )
 
-    client = _get_client()
+    active_config, env_config, prefs, resolved = await _resolve_runtime_context()
     start = time.perf_counter()
-    resp = await client.edit_image(
-        prompt,
-        references,
-        mask=mask_tuple,
-        model=model,
-        size=size,
-        quality=quality,
-        background=background,
-        output_format=output_format,
-        input_fidelity=input_fidelity,
-        n=n,
+    resp, _ = await _run_with_auto_fallback(
+        active_config,
+        env_config,
+        prefs,
+        resolved,
+        lambda c: c.edit_image(
+            prompt,
+            references,
+            mask=mask_tuple,
+            model=model,
+            size=size,
+            quality=quality,
+            background=background,
+            output_format=output_format,
+            input_fidelity=input_fidelity,
+            n=n,
+        ),
     )
     elapsed = time.perf_counter() - start
     saved_items = await asyncio.to_thread(
@@ -1192,16 +1369,22 @@ async def app_generate_image(
     overwrite: bool = False,
 ) -> CallToolResult:
     """App-only tool: generate image(s) from the Image Studio tab."""
-    client = _get_client()
+    active_config, env_config, prefs, resolved = await _resolve_runtime_context()
     start = time.perf_counter()
-    resp = await client.generate_image(
-        prompt,
-        model=model,
-        size=size,
-        quality=quality,
-        background=background,
-        output_format=output_format,
-        n=n,
+    resp, _ = await _run_with_auto_fallback(
+        active_config,
+        env_config,
+        prefs,
+        resolved,
+        lambda c: c.generate_image(
+            prompt,
+            model=model,
+            size=size,
+            quality=quality,
+            background=background,
+            output_format=output_format,
+            n=n,
+        ),
     )
     elapsed = time.perf_counter() - start
     saved_items = await asyncio.to_thread(
@@ -1277,18 +1460,24 @@ async def app_edit_image(
 
     references = await asyncio.to_thread(_gather_refs)
 
-    client = _get_client()
+    active_config, env_config, prefs, resolved = await _resolve_runtime_context()
     start = time.perf_counter()
-    resp = await client.edit_image(
-        prompt,
-        references,
-        model=model,
-        size=size,
-        quality=quality,
-        background=background,
-        output_format=output_format,
-        input_fidelity=input_fidelity,
-        n=n,
+    resp, _ = await _run_with_auto_fallback(
+        active_config,
+        env_config,
+        prefs,
+        resolved,
+        lambda c: c.edit_image(
+            prompt,
+            references,
+            model=model,
+            size=size,
+            quality=quality,
+            background=background,
+            output_format=output_format,
+            input_fidelity=input_fidelity,
+            n=n,
+        ),
     )
     elapsed = time.perf_counter() - start
     saved_items = await asyncio.to_thread(

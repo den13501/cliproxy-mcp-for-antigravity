@@ -1078,3 +1078,275 @@ body {
   color: var(--color-text-secondary, #5f6368);
   word-break: break-all;
 }
+
+/* Connection Endpoint Switcher & Drawer */
+.conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 150px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-primary, #d7dce3);
+  background: var(--color-background-secondary, #f7f8fa);
+  color: var(--color-text-primary, #1f1f1f);
+  cursor: pointer;
+}
+
+.conn-pill.open {
+  border-color: var(--color-ring-primary, #1a73e8);
+  background: var(--color-background-info, #e8f0fe);
+}
+
+.conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #4285f4;
+  flex: 0 0 auto;
+}
+
+.conn-dot.lan {
+  background: #10b981;
+}
+
+.conn-dot.fallback {
+  background: #f59e0b;
+}
+
+.conn-dot.error {
+  background: #ea4335;
+}
+
+#conn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn-gear {
+  font-size: 11px;
+  color: var(--color-text-secondary, #5f6368);
+  flex: 0 0 auto;
+}
+
+.connection-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--color-background-secondary, #f7f8fa);
+  border: 1px solid var(--color-border-primary, #d7dce3);
+}
+
+.conn-panel-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.conn-active-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.conn-active-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.conn-state-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--color-background-info, #e8f0fe);
+  color: var(--color-text-info, #174ea6);
+}
+
+.conn-state-badge.lan {
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+
+.conn-state-badge.fallback {
+  background: rgba(245, 158, 11, 0.18);
+  color: #b45309;
+}
+
+.conn-state-badge.error {
+  background: rgba(234, 67, 53, 0.15);
+  color: var(--color-text-danger, #c5221f);
+}
+
+.conn-latency {
+  font-size: 11px;
+  color: var(--color-text-secondary, #5f6368);
+}
+
+.conn-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--color-text-secondary, #5f6368);
+  word-break: break-all;
+}
+
+.conn-fallback-note {
+  font-size: 11px;
+  color: #b45309;
+}
+
+.conn-panel-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.conn-mode-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.conn-endpoints-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.conn-endpoints-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.conn-ep-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: var(--color-background-primary, #ffffff);
+  border: 1px solid var(--color-border-primary, #e2e4e9);
+}
+
+.conn-ep-row.active {
+  border-color: #10b981;
+}
+
+.conn-ep-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.conn-ep-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 150px;
+}
+
+.conn-ep-name-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.conn-ep-name {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.conn-ep-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+
+.conn-ep-tag.lan-priority {
+  background: var(--color-background-info, #e8f0fe);
+  color: var(--color-text-info, #174ea6);
+}
+
+.conn-ep-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.conn-test-result {
+  font-size: 11px;
+  padding-top: 2px;
+}
+
+.conn-test-result.ok {
+  color: #059669;
+}
+
+.conn-test-result.err {
+  color: var(--color-text-danger, #c5221f);
+}
+
+.conn-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--color-border-primary, #e2e4e9);
+}
+
+.conn-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.conn-input-name {
+  flex: 1 1 110px;
+}
+
+.conn-input-url {
+  flex: 2 1 190px;
+}
+
+.conn-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.conn-form-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.status-text.ok {
+  color: #059669;
+}
+
+.status-text.err {
+  color: var(--color-text-danger, #c5221f);
+}

@@ -186,7 +186,7 @@ wheels = [
 
 [[package]]
 name = "cliproxy-mcp-for-antigravity"
-version = "0.1.0"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
